@@ -1,0 +1,243 @@
+"""Configuration loading (config.toml) and storage-path helpers.
+
+Nothing here is hard-coded to a specific disk: the storage root always comes
+from the config file (default: package-side config.toml).
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG_PATH = BASE_DIR / "config.toml"
+
+DEFAULTS = {
+    "session_db_name": "wparchive_neonize.db",
+    "keep_backups_days": 14,
+    "image_max_side": 1600,
+    "image_format": "webp",
+    "image_quality": 78,
+    "video_max_height": 720,
+    "video_crf": 30,
+    "audio_bitrate": "24k",
+    "strip_gps": True,
+    "host": "127.0.0.1",
+    "port": 8080,
+    "include": [],
+    "exclude": [],
+    "media_workers": 2,
+    "media_min_interval": 1.0,          # legacy single knob (live fallback)
+    "media_min_interval_live": 0.5,
+    "media_min_interval_history": 3.0,
+    "max_live_per_minute": 60,          # token-bucket cap, live downloads
+    "max_history_per_minute": 10,       # token-bucket cap, history-sync media
+    "media_download_timeout": 30.0,
+    "skip_history_media": True,
+    "history_media_max_age_days": 14,
+    "disk_warn_pct": 90,
+}
+
+
+def _nested(d: dict, section: str, key: str, fallback):
+    sec = d.get(section)
+    if isinstance(sec, dict) and key in sec:
+        return sec[key]
+    return fallback
+
+
+@dataclass
+class StorageConfig:
+    root: Path
+    keep_backups_days: int = 14
+
+    @property
+    def db_path(self) -> Path:
+        return self.root / "db" / "wparchive.sqlite"
+
+    @property
+    def media_dir(self) -> Path:
+        return self.root / "media"
+
+    @property
+    def export_dir(self) -> Path:
+        return self.root / "export"
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.root / "backup"
+
+    @property
+    def session_dir(self) -> Path:
+        return self.root / "session"
+
+    @property
+    def tmp_dir(self) -> Path:
+        return self.root / "tmp"
+
+
+@dataclass
+class MediaConfig:
+    image_max_side: int = 1600
+    image_format: str = "webp"
+    image_quality: int = 78
+    video_max_height: int = 720
+    video_crf: int = 30
+    audio_bitrate: str = "24k"
+    strip_gps: bool = True
+    workers: int = 2
+    # Rate limiting: live messages and history-sync media have their own
+    # pacing (the legacy min_interval is honored when the split keys are
+    # absent from the config file).
+    min_interval: float = 1.0
+    min_interval_live: float = 0.5
+    min_interval_history: float = 3.0
+    # Per-minute download budget (token bucket) per class, on top of the
+    # spacing above: no more than max_*_per_minute download_any() calls in
+    # any 60s window.
+    max_live_per_minute: int = 60
+    max_history_per_minute: int = 10
+    # Hard watchdog for one download_any() call (neonize/whatsmeow set no
+    # timeout of their own — a stalled CDN GET could pin a worker forever).
+    download_timeout: float = 30.0
+    # History-sync media policy: WhatsApp CDN links of old messages are
+    # usually expired, so downloading them only produces empty errors.
+    # skip_history_media=true never downloads for history items; when set to
+    # false, only messages younger than history_media_max_age_days are tried
+    # (unknown age counts as old).
+    skip_history_media: bool = True
+    history_media_max_age_days: int = 14
+
+
+@dataclass
+class WebConfig:
+    host: str = "127.0.0.1"
+    port: int = 8080
+
+
+@dataclass
+class ChatsConfig:
+    include: list[str] = field(default_factory=list)
+    exclude: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Config:
+    storage: StorageConfig
+    media: MediaConfig
+    web: WebConfig
+    chats: ChatsConfig
+    session_db_name: str = "wparchive_neonize.db"
+    disk_warn_pct: int = 90
+
+    @property
+    def session_db_path(self) -> Path:
+        return self.storage.session_dir / self.session_db_name
+
+
+def load_config(path: str | Path | None = None) -> Config:
+    """Load config.toml. Unknown keys are ignored; missing keys get defaults."""
+    cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
+    data: dict = {}
+    if cfg_path.exists():
+        with open(cfg_path, "rb") as fh:
+            data = tomllib.load(fh)
+
+    root = os.environ.get("WPARSIV_ROOT") or _nested(data, "storage", "root", "/mnt/wparsiv")
+    storage = StorageConfig(
+        root=Path(root),
+        keep_backups_days=int(
+            _nested(data, "storage", "keep_backups_days", DEFAULTS["keep_backups_days"])
+        ),
+    )
+    # Legacy single rate-limit key: still honored when the split keys are
+    # absent from the config file.
+    legacy_interval = float(
+        _nested(data, "media", "min_interval", DEFAULTS["media_min_interval"])
+    )
+    media = MediaConfig(
+        image_max_side=int(_nested(data, "media", "image_max_side", DEFAULTS["image_max_side"])),
+        image_format=str(_nested(data, "media", "image_format", DEFAULTS["image_format"])),
+        image_quality=int(_nested(data, "media", "image_quality", DEFAULTS["image_quality"])),
+        video_max_height=int(
+            _nested(data, "media", "video_max_height", DEFAULTS["video_max_height"])
+        ),
+        video_crf=int(_nested(data, "media", "video_crf", DEFAULTS["video_crf"])),
+        audio_bitrate=str(_nested(data, "media", "audio_bitrate", DEFAULTS["audio_bitrate"])),
+        strip_gps=bool(_nested(data, "media", "strip_gps", DEFAULTS["strip_gps"])),
+        workers=int(_nested(data, "media", "workers", DEFAULTS["media_workers"])),
+        min_interval=legacy_interval,
+        min_interval_live=float(
+            _nested(data, "media", "min_interval_live", legacy_interval)
+        ),
+        min_interval_history=float(
+            _nested(data, "media", "min_interval_history", DEFAULTS["media_min_interval_history"])
+        ),
+        max_live_per_minute=int(
+            _nested(data, "media", "max_live_per_minute", DEFAULTS["max_live_per_minute"])
+        ),
+        max_history_per_minute=int(
+            _nested(data, "media", "max_history_per_minute", DEFAULTS["max_history_per_minute"])
+        ),
+        download_timeout=float(
+            _nested(data, "media", "download_timeout", DEFAULTS["media_download_timeout"])
+        ),
+        skip_history_media=bool(
+            _nested(data, "media", "skip_history_media", DEFAULTS["skip_history_media"])
+        ),
+        history_media_max_age_days=int(
+            _nested(
+                data, "media", "history_media_max_age_days",
+                DEFAULTS["history_media_max_age_days"],
+            )
+        ),
+    )
+    web = WebConfig(
+        host=str(_nested(data, "web", "host", DEFAULTS["host"])),
+        port=int(_nested(data, "web", "port", DEFAULTS["port"])),
+    )
+    chats = ChatsConfig(
+        include=[str(x) for x in _nested(data, "chats", "include", DEFAULTS["include"])],
+        exclude=[str(x) for x in _nested(data, "chats", "exclude", DEFAULTS["exclude"])],
+    )
+    return Config(
+        storage=storage,
+        media=media,
+        web=web,
+        chats=chats,
+        session_db_name=str(data.get("session_db_name", DEFAULTS["session_db_name"])),
+        disk_warn_pct=int(data.get("disk_warn_pct", DEFAULTS["disk_warn_pct"])),
+    )
+
+
+def ensure_dirs(cfg: Config) -> None:
+    """Create the storage layout with private permissions (dirs 700)."""
+    root = cfg.storage.root
+    for sub in (
+        root / "db",
+        cfg.storage.media_dir,
+        cfg.storage.export_dir,
+        cfg.storage.backup_dir,
+        cfg.storage.session_dir,
+        cfg.storage.tmp_dir,
+    ):
+        sub.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:  # existing dirs may be wider than intended
+            os.chmod(sub, 0o700)
+        except OSError:
+            pass
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
+
+
+def chat_allowed(jid: str, chats_cfg: ChatsConfig) -> bool:
+    """Apply [chats] include/exclude filters (exact jid match)."""
+    if chats_cfg.exclude and jid in chats_cfg.exclude:
+        return False
+    if chats_cfg.include and jid not in chats_cfg.include:
+        return False
+    return True

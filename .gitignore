@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+wparchive.egg-info/
+
+# Virtualenv
+.venv/
+
+# Local config & personal/private material — never publish
+wparchive/config.toml
+RISK-RAPORU.md
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Anything runtime/session-like
+session/
