@@ -1,0 +1,45 @@
+# wparchive configuration
+# Storage root — never hard-coded in source; everything is derived from here.
+
+[storage]
+root = "/mnt/wparsiv"
+keep_backups_days = 336
+
+[media]
+image_max_side = 1600
+image_format = "webp"
+image_quality = 78   # was 80: a few percent smaller photos, negligible visual change
+video_max_height = 720
+video_crf = 30       # was 28: smaller videos, still good quality
+audio_bitrate = "24k"
+strip_gps = true
+workers = 2          # parallel compress threads (downloads are serialized)
+# Download pacing (ban-risk throttle), separate for live vs history-sync:
+min_interval_live = 0.5      # min seconds between download_any() calls (live messages)
+min_interval_history = 3.0   # history-sync media: slower pace
+max_live_per_minute = 60     # max media downloads per minute (live)
+max_history_per_minute = 10  # max media downloads per minute (history-sync)
+# NOTE: pacing values above only take effect after a service restart; the
+# running process keeps the values it read at startup.
+download_timeout = 30        # hard watchdog per download (whatsmeow sets no timeout)
+# History-sync media: CDN links of old messages are usually expired; downloading
+# them only produced thousands of empty CDN errors (see RISK-RAPORU.md §5.1).
+skip_history_media = true            # never download media for history-sync items
+history_media_max_age_days = 14      # only used when skip_history_media = false
+
+[web]
+host = "127.0.0.1"
+port = 8081
+
+[chats]
+# Empty include = archive ALL chats. Examples:
+#   include = ["120363012345678901@g.us", "15551234567@s.whatsapp.net"]
+#   exclude = ["status@broadcast"]
+include = []
+exclude = []
+
+# Neonize session database file name inside <root>/session (chmod 700)
+session_db_name = "wparchive_neonize.db"
+
+# Warn (log + events table) when the storage filesystem is used this much
+disk_warn_pct = 90
