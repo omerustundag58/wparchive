@@ -142,3 +142,35 @@ def test_view_mine_right_and_deleted(client, store):
     assert ">Sen</span>" in r.text
     # newer page sits at the bottom: doc order oldest->newest
     assert r.text.index("kendi mesajim") >= 0
+
+
+def test_search_and_view_message_kind_filters(client, store):
+    seed(store)
+    store.store_message(nz.normalize_message({
+        "msg_id": "w-audio", "chat_jid": "120363@g.us", "chat_name": "Grup A",
+        "sender_jid": "15551234567@s.whatsapp.net", "sender_name": "Ali",
+        "sent_at": "2026-12-14T10:05:00+00:00", "kind": "audio", "text": None,
+    }))
+    store.store_message(nz.normalize_message({
+        "msg_id": "w-image", "chat_jid": "120363@g.us", "chat_name": "Grup A",
+        "sender_jid": "15551234567@s.whatsapp.net", "sender_name": "Ali",
+        "sent_at": "2026-12-14T10:06:00+00:00", "kind": "image", "text": "foto",
+    }))
+
+    data = client.get("/search", params={"msg_kind": "audio"}).json()
+    assert [r["msg_id"] for r in data["results"]] == ["w-audio"]
+    data = client.get("/search", params={"msg_kind": "media"}).json()
+    assert [r["msg_id"] for r in data["results"]] == ["w-image"]
+    data = client.get("/search", params={"msg_kind": "text", "has_media": 1}).json()
+    assert [r["msg_id"] for r in data["results"]] == ["w1"]
+    data = client.get("/search", params={"has_media": 0, "msg_kind": "media"}).json()
+    assert [r["msg_id"] for r in data["results"]] == ["w-image"]
+
+    r = client.get("/", params={"msg_kind": "audio"})
+    assert r.status_code == 200 and 'badge kind">audio' in r.text and "Sesli mesaj" in r.text
+    assert "merhaba arama" not in r.text and "foto" not in r.text
+
+    r = client.get("/view/1", params={"msg_kind": "audio"})
+    assert r.status_code == 200 and "Sesli mesaj" in r.text and "foto" not in r.text
+    chat = client.get("/chat/1", params={"msg_kind": "media"}).json()
+    assert [m["msg_id"] for m in chat["messages"]] == ["w-image"]

@@ -7,15 +7,17 @@ logs (journald) — jids are masked, media is referenced by sha256/kind only.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import re
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .config import Config, ensure_dirs, load_config
-from .normalize import mask_jid
+from .normalize import mask_jid, parse_iso
 
 os.umask(0o077)  # files 600, dirs 700
 
@@ -79,7 +81,19 @@ def cmd_run(cfg: Config, show_qr: bool) -> int:
     return 0
 
 
-def cmd_web(cfg: Config) -> int:
+WEB_UNIT = "wparchive-web.service"
+
+
+def _systemctl_user(*args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["systemctl", "--user", *args],
+        text=True, capture_output=True, timeout=timeout, check=False,
+    )
+
+
+def cmd_web(cfg: Config, action: str = "run") -> int:
+    if action in {"start", "stop", "restart", "status"}:
+        return _cmd_web_service(cfg, action)
     from .web import run_web
 
     ensure_dirs(cfg)
@@ -88,6 +102,41 @@ def cmd_web(cfg: Config) -> int:
         run_web(cfg, store)
     finally:
         store.close()
+    return 0
+
+
+def _cmd_web_service(cfg: Config, action: str) -> int:
+    url = f"http://{cfg.web.host}:{cfg.web.port}"
+    try:
+        if action == "status":
+            proc = _systemctl_user("is-active", WEB_UNIT)
+            state = (proc.stdout or "").strip() or "unknown"
+            enabled = _systemctl_user("is-enabled", WEB_UNIT)
+            autostart = (enabled.stdout or "").strip() or "unknown"
+            if state == "active":
+                print(f"web ui: active ({url}, autostart: {autostart})")
+                return 0
+            print(f"web ui: {state} (autostart: {autostart})")
+            return 1
+        proc = _systemctl_user(action, WEB_UNIT)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            print(f"web {action} failed: {detail or f'systemctl rc={proc.returncode}'}",
+                  file=sys.stderr)
+            return 1
+    except FileNotFoundError:
+        print("systemctl not found; use 'wparchive web' to run in the foreground",
+              file=sys.stderr)
+        return 1
+    except subprocess.TimeoutExpired:
+        print(f"web {action} timed out waiting for systemd", file=sys.stderr)
+        return 1
+    if action == "stop":
+        print("web ui stopped")
+    elif action == "start":
+        print(f"web ui started: {url}")
+    else:
+        print(f"web ui restarted: {url}")
     return 0
 
 
@@ -102,11 +151,11 @@ def cmd_export(cfg: Config, days: int, date_str: str | None, all_days: bool) -> 
             files = export_day(store, cfg, day)
         elif all_days:
             files = []
-            first = store.search(page=1, page_size=1)
-            if first:
-                first_date = datetime.fromisoformat(first[0]["sent_at"]).date()
+            earliest = store.earliest_message_sent_at()
+            first_dt = parse_iso(earliest) if earliest else None
+            if first_dt is not None:
+                day = first_dt.astimezone().date()
                 today = datetime.now(UTC).astimezone().date()
-                day = first_date
                 while day <= today:
                     files.extend(export_day(store, cfg, day))
                     day += timedelta(days=1)
@@ -147,14 +196,25 @@ def cmd_backup(cfg: Config) -> int:
         dest = cfg.storage.backup_dir / f"wparchive-{stamp}.sqlite"
         store.backup_to(dest)
         dest.chmod(0o600)
-        # retention: keep the newest N backups (N = keep_backups_days)
-        backups = sorted(
-            p for p in cfg.storage.backup_dir.glob("wparchive-*.sqlite") if p.is_file()
+        from .backup import maintain_backups
+
+        try:
+            stats = maintain_backups(
+                cfg.storage.backup_dir,
+                keep_last=cfg.storage.backup_keep_last,
+                keep_daily=cfg.storage.backup_keep_daily,
+                keep_weekly=cfg.storage.backup_keep_weekly,
+            )
+        except Exception as exc:  # noqa: BLE001 - retention must not fail backup
+            logging.getLogger("wparchive").warning(
+                "backup retention failed: %s: %s", type(exc).__name__, exc
+            )
+            stats = {"kept": None, "compressed": None, "deleted": None}
+        print(
+            f"backup written: {dest} "
+            f"(kept={stats['kept']} compressed={stats['compressed']} "
+            f"deleted={stats['deleted']})"
         )
-        for old in backups[: max(0, len(backups) - cfg.storage.keep_backups_days)]:
-            old.unlink(missing_ok=True)
-        print(f"backup written: {dest} ({len(backups)} total, "
-              f"keeping {cfg.storage.keep_backups_days})")
         return 0
     finally:
         store.close()
@@ -173,15 +233,165 @@ def cmd_db_optimize(cfg: Config) -> int:
         store.close()
 
 
+def _print_json(data) -> None:
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+_MSG_KIND_CHOICES = [
+    "media", "text", "audio", "document", "image", "video", "sticker",
+    "reaction", "poll", "location", "contact", "other",
+]
+
+
+def _has_media_flag(value: str) -> bool | None:
+    return None if value == "any" else value == "yes"
+
+
+def _message_line(row: dict) -> str:
+    when = (row.get("sent_at") or "?")[:19].replace("T", " ")
+    sender = row.get("sender_name") or (
+        mask_jid(row.get("sender_jid")) if row.get("sender_jid") else "?"
+    )
+    chat = row.get("chat_name") or (
+        mask_jid(row.get("chat_jid")) if row.get("chat_jid") else row.get("chat_id", "?")
+    )
+    body = row.get("text") or row.get("caption") or ""
+    body = " ".join(str(body).split())
+    if len(body) > 200:
+        body = body[:197] + "..."
+    flag = " [SILINDI]" if row.get("is_deleted") else ""
+    return f"{when} [{row.get('kind')}] {chat} / {sender}{flag}: {body}"
+
+
+def cmd_search(cfg: Config, args) -> int:
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    try:
+        deleted = None if args.deleted == "any" else bool(int(args.deleted))
+        data = ArchiveService(store, cfg).search(
+            q=args.q, chat=args.chat, sender=args.sender,
+            date_from=args.date_from, date_to=args.date_to,
+            deleted=deleted, kind=args.kind, msg_kind=args.msg_kind,
+            has_media=_has_media_flag(args.with_media),
+            page=args.page, page_size=args.page_size,
+        )
+        if args.json:
+            _print_json(data)
+        else:
+            print(f"{data['total']} result(s), page {data['page']} "
+                  f"({data['count']} shown)")
+            for row in data["results"]:
+                print(_message_line(row))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_chats(cfg: Config, args) -> int:
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    try:
+        data = ArchiveService(store, cfg).list_chats(kind=args.kind)
+        if args.json:
+            _print_json(data)
+        else:
+            for c in data["chats"]:
+                name = c.get("name") or mask_jid(c.get("jid"))
+                last = (c.get("last_at") or "?")[:19].replace("T", " ")
+                print(f"{c['id']:>4} [{c.get('kind') or '?'}] {c.get('n_messages', 0):>6} "
+                      f"{last}  {name}")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_messages(cfg: Config, args) -> int:
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    try:
+        try:
+            data = ArchiveService(store, cfg).get_chat_messages(
+                args.chat_id, page=args.page, page_size=args.page_size,
+                msg_kind=args.msg_kind,
+                has_media=_has_media_flag(args.with_media),
+            )
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(data)
+        else:
+            chat = data["chat"]
+            print(f"chat {chat['id']}: {chat.get('name') or mask_jid(chat.get('jid'))}")
+            for row in data["messages"]:
+                row = {"chat_name": chat.get("name"), "chat_jid": chat.get("jid"), **row}
+                print(_message_line(row))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_stats(cfg: Config, args) -> int:
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    try:
+        data = ArchiveService(store, cfg).stats()
+        if args.json:
+            _print_json(data)
+        else:
+            media = data["media"]
+            print(f"messages: {data['messages']}")
+            print(f"chats: {data['chats']}")
+            print(f"deleted messages: {data['deleted_messages']}")
+            print(f"earliest message: {data['earliest_message'] or '-'}")
+            print(f"latest message: {data['latest_message'] or '-'}")
+            print(
+                f"media: {media['count']} file(s), "
+                f"{media['orig_bytes']} -> {media['stored_bytes']} bytes"
+            )
+            print(f"database: {data['database_bytes']} bytes")
+            print(f"disk used: {data['disk_used_percent']}%")
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_mcp(cfg: Config, args) -> int:
+    from .mcp_server import run_mcp
+
+    ensure_dirs(cfg)
+    store = _open_store(cfg)
+    try:
+        run_mcp(cfg, store, transport=args.transport,
+                host=args.host, port=args.port)
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        store.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wparchive", description="read-only WhatsApp archive")
     parser.add_argument("-c", "--config", default=None, help="path to config.toml")
+    parser.add_argument("--version", action="version", version="wparchive 1.0.0")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_run = sub.add_parser("run", help="run the archiver (connects to WhatsApp)")
     p_run.add_argument("--show-qr", action="store_true", help="print QR to terminal too")
 
-    sub.add_parser("web", help="run the search web UI")
+    p_web = sub.add_parser(
+        "web", help="run or control the search web UI (start/stop/restart/status)"
+    )
+    p_web.add_argument(
+        "web_action", nargs="?", default="run",
+        choices=["run", "start", "stop", "restart", "status"],
+        help="run in foreground (default) or control wparchive-web.service",
+    )
     sub.add_parser("init", help="create storage directories and database schema")
 
     p_exp = sub.add_parser("export", help="generate Markdown dumps")
@@ -193,13 +403,55 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("sync-names", help="backfill contact/chat/sender names from the WhatsApp session store")
     sub.add_parser("db-optimize", help="one-off maintenance: merge FTS index b-trees, checkpoint WAL")
 
+    p_search = sub.add_parser("search", help="search archived messages (read-only)")
+    p_search.add_argument("q", nargs="?", default=None, help="search words")
+    p_search.add_argument("--chat", default=None, help="chat id or jid")
+    p_search.add_argument("--sender", default=None, help="sender jid or name substring")
+    p_search.add_argument("--from", dest="date_from", default=None, help="start date (YYYY-MM-DD or ISO)")
+    p_search.add_argument("--to", dest="date_to", default=None, help="end date (YYYY-MM-DD or ISO)")
+    p_search.add_argument("--deleted", choices=["any", "0", "1"], default="any",
+                          help="filter deleted originals (default any)")
+    p_search.add_argument("--kind", choices=["group", "dm", "channel", "status", "other"],
+                          default=None, help="chat kind filter")
+    p_search.add_argument("--type", dest="msg_kind", choices=_MSG_KIND_CHOICES,
+                          default=None, help="message kind filter (media=image+video+sticker)")
+    p_search.add_argument("--with-media", dest="with_media", choices=["any", "yes", "no"],
+                          default="any", help="filter by whether media file is archived")
+    p_search.add_argument("--page", type=int, default=1, help="page number (default 1)")
+    p_search.add_argument("--page-size", type=int, default=50, help="results per page (max 200)")
+    p_search.add_argument("--json", action="store_true", help="output JSON")
+
+    p_chats = sub.add_parser("chats", help="list archived chats (read-only)")
+    p_chats.add_argument("--kind", choices=["group", "dm", "channel", "status", "other"],
+                         default=None, help="chat kind filter")
+    p_chats.add_argument("--json", action="store_true", help="output JSON")
+
+    p_messages = sub.add_parser("messages", help="show a chat's messages (read-only)")
+    p_messages.add_argument("chat_id", type=int, help="numeric chat id (see: wparchive chats)")
+    p_messages.add_argument("--page", type=int, default=1, help="page number (1=newest page)")
+    p_messages.add_argument("--page-size", type=int, default=50, help="messages per page (max 200)")
+    p_messages.add_argument("--type", dest="msg_kind", choices=_MSG_KIND_CHOICES,
+                            default=None, help="message kind filter (media=image+video+sticker)")
+    p_messages.add_argument("--with-media", dest="with_media", choices=["any", "yes", "no"],
+                            default="any", help="filter by whether media file is archived")
+    p_messages.add_argument("--json", action="store_true", help="output JSON")
+
+    p_stats = sub.add_parser("stats", help="show archive statistics (read-only)")
+    p_stats.add_argument("--json", action="store_true", help="output JSON")
+
+    p_mcp = sub.add_parser("mcp", help="run the read-only MCP server (default: stdio)")
+    p_mcp.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio",
+                       help="MCP transport (default stdio)")
+    p_mcp.add_argument("--host", default=None, help="HTTP bind host (streamable-http only)")
+    p_mcp.add_argument("--port", type=int, default=None, help="HTTP port (streamable-http only)")
+
     args = parser.parse_args(argv)
     _setup_logging()
     cfg = load_config(args.config)
     if args.cmd == "run":
         return cmd_run(cfg, show_qr=args.show_qr)
     if args.cmd == "web":
-        return cmd_web(cfg)
+        return cmd_web(cfg, action=args.web_action)
     if args.cmd == "init":
         return cmd_init(cfg)
     if args.cmd == "export":
@@ -210,6 +462,16 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_sync_names(cfg)
     if args.cmd == "db-optimize":
         return cmd_db_optimize(cfg)
+    if args.cmd == "search":
+        return cmd_search(cfg, args)
+    if args.cmd == "chats":
+        return cmd_chats(cfg, args)
+    if args.cmd == "messages":
+        return cmd_messages(cfg, args)
+    if args.cmd == "stats":
+        return cmd_stats(cfg, args)
+    if args.cmd == "mcp":
+        return cmd_mcp(cfg, args)
     return 2
 
 

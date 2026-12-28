@@ -326,19 +326,119 @@ def test_download_timeout_abandons_and_reports(cfg, store):
         return b"late"
 
     started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        proc._download(slow, nz.MediaRef())
-    assert time.monotonic() - started < 0.45   # did not wait for the slow body
-
-    # the timeout surfaces as a media_error event; message stays media-less
     proc._process_safe(
         1, "m-timeout", nz.MediaRef(mime="image/jpeg"), "image", None, slow,
     )
+    assert time.monotonic() - started < 0.45   # did not wait for the slow body
+
+    # the timeout surfaces as a media_error event; message stays media-less
     with store._lock:
         ev = store._conn.execute(
             "SELECT kind, summary FROM events WHERE summary='TimeoutError'"
         ).fetchone()
     assert ev is not None and ev["kind"] == "media_error"
+
+    # while the abandoned download still runs, new downloads fail fast
+    with pytest.raises(RuntimeError, match="still running"):
+        proc._download(lambda: b"should-not-run", nz.MediaRef())
+
+    # once the slow call finishes, the limiter recovers
+    time.sleep(0.55)
+    assert not proc.limiter.is_stuck()
+    assert proc._download(lambda: b"ok", nz.MediaRef()) == b"ok"
+
+
+def test_timeout_transfers_lock_without_concurrent_downloads(cfg, store):
+    cfg.media.min_interval_live = 0.0
+    cfg.media.download_timeout = 0.1
+    p1 = make_processor(cfg, store)
+    p2 = type(p1)(cfg, store, limiter=p1.limiter)   # shared across reconnect
+    state = {"active": 0, "max_active": 0}
+    guard = threading.Lock()
+    finished = threading.Event()
+
+    def slow():
+        with guard:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        time.sleep(0.4)
+        with guard:
+            state["active"] -= 1
+        finished.set()
+        return b"late"
+
+    with pytest.raises(TimeoutError):
+        p1._download(slow, nz.MediaRef())
+    # second processor sees the same stuck state and does not start a download
+    with pytest.raises(RuntimeError, match="still running"):
+        p2._download(lambda: b"nope", nz.MediaRef())
+    assert finished.wait(2.0)
+    time.sleep(0.05)
+    assert state["max_active"] == 1
+    assert p2._download(lambda: b"ok", nz.MediaRef()) == b"ok"
+
+
+def test_shared_limiter_enforces_spacing_across_processors(cfg, store):
+    cfg.media.min_interval_live = 0.2
+    cfg.media.max_live_per_minute = 60
+    p1 = make_processor(cfg, store)
+    p2 = type(p1)(cfg, store, limiter=p1.limiter)
+    starts: list[float] = []
+
+    def call(proc):
+        proc._download(lambda: starts.append(time.monotonic()), nz.MediaRef())
+
+    first = threading.Thread(target=call, args=(p1,), daemon=True)
+    first.start()
+    deadline = time.monotonic() + 2.0
+    while not starts and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert len(starts) == 1
+    second = threading.Thread(target=call, args=(p2,), daemon=True)
+    second.start()
+    first.join(2.0)
+    second.join(2.0)
+    assert len(starts) == 2
+    assert starts[1] - starts[0] >= 0.17
+
+
+def test_shared_limiter_budget_across_processors(cfg, store):
+    cfg.media.min_interval_live = 0.0
+    cfg.media.max_live_per_minute = 1
+    p1 = make_processor(cfg, store)
+    p2 = type(p1)(cfg, store, limiter=p1.limiter)
+    p1._download(lambda: None, nz.MediaRef())
+    blocked = threading.Thread(
+        target=p2._download, args=(lambda: None, nz.MediaRef()), daemon=True
+    )
+    blocked.start()
+    blocked.join(0.3)
+    assert blocked.is_alive()          # shared live budget is spent
+
+
+def test_history_media_skip_happens_before_queueing(cfg, store):
+    from datetime import UTC, datetime, timedelta
+
+    cfg.media.skip_history_media = False
+    proc = make_processor(cfg, store)
+    submitted = []
+    proc._executor.submit = lambda *a, **kw: submitted.append(a)
+    old = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+    recent = datetime.now(UTC).isoformat()
+    ref = nz.MediaRef(mime="image/jpeg")
+
+    assert proc.submit(
+        1, "m-old", ref, "image", is_history=True, sent_at=old,
+    ) is False
+    assert submitted == []
+    assert proc._history_skipped == 1
+
+    assert proc.submit(
+        1, "m-new", ref, "image", is_history=True, sent_at=recent,
+    ) is True
+    assert len(submitted) == 1
+    assert proc.submit(1, "m-live", ref, "image") is True
+    assert len(submitted) == 2
 
 
 # --------------------------------------------- per-minute cap (token bucket)
@@ -411,3 +511,31 @@ def test_download_per_minute_cap_is_separate_per_class(cfg, store):
     assert done.wait(2.0)
     assert calls == ["live", "hist"]
     assert proc._buckets["live"][0] < 1.0 <= proc._buckets["history"][0]
+
+
+def test_write_media_file_parallel_same_digest_stays_intact(cfg, store):
+    proc = make_processor(cfg, store)
+    digest = "d" * 64
+    payload_a = b"A" * 1_000_000
+    payload_b = b"B" * 1_000_000
+    barrier = threading.Barrier(2)
+    paths = []
+    errors = []
+
+    def writer(payload):
+        barrier.wait()
+        try:
+            paths.append(proc._write_media_file(digest, "bin", payload))
+        except BaseException as exc:  # pragma: no cover - failure detail
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(p,)) for p in (payload_a, payload_b)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5.0)
+    assert not errors
+    assert len(paths) == 2
+    final = paths[0]
+    assert final.read_bytes() in (payload_a, payload_b)
+    assert [p.name for p in final.parent.iterdir()] == [f"{digest}.bin"]

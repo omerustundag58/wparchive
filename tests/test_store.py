@@ -324,3 +324,156 @@ def test_search_count_matches_search_extended(store):
     ]
     for kw in cases:
         assert len(store.search(**kw)) == store.search_count(**kw), kw
+
+
+def test_store_messages_batch_order_and_merge(store):
+    batch = [
+        msg(msg_id="b1", text="birinci", chat="1203630001@g.us"),
+        msg(msg_id="b1", text=None, kind="other", chat="1203630001@g.us"),
+        msg(msg_id="b2", text="ikinci", chat="1203630001@g.us"),
+        msg(msg_id="b3", text="başka sohbet", chat="15550001111@s.whatsapp.net",
+            chat_name="Bob"),
+    ]
+    ids = store.store_messages(batch)
+    assert len(ids) == 4
+    assert all(i > 0 for i in ids)
+    assert ids[0] == ids[1]                      # duplicate merged into same row
+    assert len({ids[0], ids[2], ids[3]}) == 3
+    assert store.count_messages() == 3
+    assert store.count_chats() == 2
+    assert store.search(q="birinci")[0]["text"] == "birinci"
+    assert store.store_messages([]) == []
+
+
+def test_store_messages_fallback_isolates_bad_row(store, monkeypatch):
+    original = store._store_message_tx
+
+    def flaky(conn, m, media_sha256=None, chat_cache=None):
+        if m.msg_id == "bad":
+            raise sqlite3.OperationalError("boom")
+        return original(conn, m, media_sha256, chat_cache)
+
+    monkeypatch.setattr(store, "_store_message_tx", flaky)
+    ids = store.store_messages([
+        msg(msg_id="ok1", text="iyi birinci"),
+        msg(msg_id="bad", text="bozuk"),
+        msg(msg_id="ok2", text="iyi ikinci"),
+    ])
+    assert ids[0] > 0 and ids[1] == 0 and ids[2] > 0
+    assert store.count_messages() == 2
+    assert len(store.search(q="iyi")) == 2
+
+
+def test_store_date_range_and_media_stats(store):
+    assert store.earliest_message_sent_at() is None
+    assert store.message_date_range() == (None, None)
+    store.store_messages([
+        msg(msg_id="d1", sent_at="2026-12-10T08:00:00+00:00"),
+        msg(msg_id="d2", sent_at="2026-12-20T08:00:00+00:00"),
+    ])
+    store.apply_deletion(nz.normalize_deletion(
+        {"msg_id": "d1", "chat_jid": "120363@g.us"}))
+    store.upsert_media({
+        "sha256": "c" * 64, "path": "/tmp/c.webp", "mime": "image/webp",
+        "orig_size": 100, "stored_size": 40, "compressed": 1,
+    })
+    assert store.earliest_message_sent_at() == "2026-12-10T08:00:00+00:00"
+    assert store.message_date_range() == (
+        "2026-12-10T08:00:00+00:00", "2026-12-20T08:00:00+00:00",
+    )
+    assert store.count_deleted() == 1
+    assert store.media_stats() == {
+        "count": 1, "orig_bytes": 100, "stored_bytes": 40,
+    }
+
+
+def test_migration_drops_redundant_deleted_index(tmp_path):
+    from wparchive.store import Store
+
+    path = tmp_path / "mig.sqlite"
+    s1 = Store(path)
+    s1._conn.execute("CREATE INDEX idx_messages_deleted ON messages(is_deleted)")
+    s1._conn.commit()
+    s1.close()
+
+    s2 = Store(path)
+    try:
+        names = {r["name"] for r in s2._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='messages'")}
+        assert "idx_messages_deleted" not in names
+        assert "idx_messages_deleted_time" in names
+    finally:
+        s2.close()
+
+
+def test_search_fallback_like_respects_filters_and_escapes(store):
+    """FTS syntax errors fall back to LIKE without losing filter params."""
+    store.store_message(msg(msg_id="f1", chat="120363@g.us", sender_name="Ali",
+                            text='bir " tirnak %_deger'))
+    store.store_message(msg(msg_id="f2", chat="120363@g.us", sender_name="Veli",
+                            text='iki " tirnak'))
+    store.store_message(msg(msg_id="f3", chat="15550001111@s.whatsapp.net",
+                            sender_name="Ali", text='uc " tirnak'))
+
+    # A lone quote breaks the FTS query and forces the LIKE fallback.
+    rows = store.search(q='"', chat="120363@g.us")
+    assert {r["msg_id"] for r in rows} == {"f1", "f2"}
+    assert store.search_count(q='"', chat="120363@g.us") == 2
+
+    rows = store.search(q='"', sender="Veli")
+    assert [r["msg_id"] for r in rows] == ["f2"]
+    assert store.search_count(q='"', sender="Veli") == 1
+
+    rows = store.search(q='"', chat="120363@g.us", sender="Ali")
+    assert [r["msg_id"] for r in rows] == ["f1"]
+    assert store.search_count(q='"', chat="120363@g.us", sender="Ali") == 1
+
+    # LIKE wildcards in the query are literal.
+    assert [r["msg_id"] for r in store.search(q='%_deger')] == ["f1"]
+    assert store.search_count(q='%_deger') == 1
+
+
+def test_store_messages_batch_updates_cached_chat_name(store):
+    batch = [
+        msg(msg_id="n1", chat="1203630002@g.us", chat_name=None, text="ilk"),
+        msg(msg_id="n2", chat="1203630002@g.us", chat_name="Sonradan Gelen Ad", text="ikinci"),
+    ]
+    assert all(i > 0 for i in store.store_messages(batch))
+    chat = next(c for c in store.list_chats() if c["jid"] == "1203630002@g.us")
+    assert chat["name"] == "Sonradan Gelen Ad"
+
+
+def test_search_message_kind_and_has_media_filters(store):
+    batch = [
+        msg(msg_id="mk-text", text="metin mesaj", sent_at="2026-12-14T10:00:01+00:00"),
+        msg(msg_id="mk-audio", kind="audio", text=None, sent_at="2026-12-14T10:00:02+00:00"),
+        msg(msg_id="mk-doc", kind="document", text=None, sent_at="2026-12-14T10:00:03+00:00"),
+        msg(msg_id="mk-img", kind="image", text=None, sent_at="2026-12-14T10:00:04+00:00"),
+        msg(msg_id="mk-vid", kind="video", text=None, sent_at="2026-12-14T10:00:05+00:00"),
+        msg(msg_id="mk-stk", kind="sticker", text=None, sent_at="2026-12-14T10:00:06+00:00"),
+    ]
+    ids = store.store_messages(batch)
+    assert all(ids)
+    sha = "b" * 64
+    store.upsert_media({
+        "sha256": sha, "path": "/tmp/b.ogg", "mime": "audio/ogg",
+        "orig_size": 10, "stored_size": 8, "compressed": 1,
+    })
+    store.set_media_sha256(1, "mk-audio", sha)
+
+    def ids_for(**kw):
+        rows = store.search(**kw)
+        assert store.search_count(**kw) == len(rows), kw
+        return {r["msg_id"] for r in rows}
+
+    assert ids_for(msg_kind="text") == {"mk-text"}
+    assert ids_for(msg_kind="audio") == {"mk-audio"}
+    assert ids_for(msg_kind="document") == {"mk-doc"}
+    assert ids_for(msg_kind="media") == {"mk-img", "mk-vid", "mk-stk"}
+    assert ids_for(has_media=True) == {"mk-audio"}
+    assert ids_for(has_media=False) == {"mk-text", "mk-doc", "mk-img", "mk-vid", "mk-stk"}
+    assert ids_for(msg_kind="media", has_media=False) == {"mk-img", "mk-vid", "mk-stk"}
+    assert [r["msg_id"] for r in store.recent(msg_kind="audio")] == ["mk-audio"]
+    assert [r["msg_id"] for r in store.chat_messages(1, msg_kind="media")] == [
+        "mk-img", "mk-vid", "mk-stk",
+    ]

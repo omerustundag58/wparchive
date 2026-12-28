@@ -40,7 +40,7 @@ from neonize.utils.jid import Jid2String
 
 from . import normalize as nz
 from .config import Config, chat_allowed
-from .media import MediaProcessor
+from .media import DownloadLimiter, MediaProcessor
 from .revoke import handle_deletion
 from .namesync import sync_names
 from .store import Store, disk_usage_pct
@@ -269,7 +269,13 @@ class ArchiveClient:
         self.cfg = cfg
         self.store = store
         self.show_qr = show_qr
-        self.media = MediaProcessor(cfg, store)
+        # Shared across reconnects so fresh MediaProcessor instances never
+        # reset the live/history download budget or race the download lock.
+        self._download_limiter = DownloadLimiter(
+            int(cfg.media.max_live_per_minute),
+            int(cfg.media.max_history_per_minute),
+        )
+        self.media = MediaProcessor(cfg, store, limiter=self._download_limiter)
         self.self_jid: str | None = None
         self._stop_requested = False
         self._session_invalid = False
@@ -287,9 +293,20 @@ class ArchiveClient:
         DiskWatch(self.cfg, self.store).start()
         backoff = 5
         while not self._stop_requested:
-            client = NewClient(str(self.cfg.session_db_path))
+            # Fresh processor per connection: queued/running jobs still hold
+            # the old neonize client closure, so they must not be reused with
+            # the new connection. The limiter (pacing state/lock) is shared.
+            try:
+                self.media.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self.media = MediaProcessor(
+                self.cfg, self.store, limiter=self._download_limiter
+            )
+            client = None
             started = time.monotonic()
             try:
+                client = NewClient(str(self.cfg.session_db_path))
                 self._wire_events(client)
                 client.connect()
                 # clean return happens when stop() was requested
@@ -311,16 +328,18 @@ class ArchiveClient:
                 raise ConnectionError("connect returned unexpectedly")
             except KeyboardInterrupt:
                 self._stop_requested = True
-                try:
-                    client.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+                if client is not None:
+                    try:
+                        client.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
                 break
             except Exception as exc:  # noqa: BLE001
-                try:
-                    client.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+                if client is not None:
+                    try:
+                        client.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
                 if self._session_invalid:
                     # Ban-risk mitigation: never auto re-pair. Surface the
                     # invalid session and require the user to restore by hand.
@@ -351,7 +370,7 @@ class ArchiveClient:
         log.info("archive client stopped")
 
     def _invalidate_session(self) -> None:
-        """Rename the (invalid) session store and restart the QR flow."""
+        """Move the invalid session store aside (manual re-pair required)."""
         db = self.cfg.session_db_path
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S")
         for suffix in ("", "-wal", "-shm"):
@@ -364,7 +383,7 @@ class ArchiveClient:
                     pass
         self._clear_qr()
         self.self_jid = None
-        log.warning("session invalid — QR pairing will restart")
+        log.warning("session invalid — session moved aside; manual re-pair required")
 
     # -------------------------------------------------------------------- QR
     def _on_qr(self, client: NewClient, qr_data: bytes) -> None:
@@ -496,20 +515,24 @@ class ArchiveClient:
         jid = _jid_str(ev.JID)
         if not jid:
             return
-        self.store.ensure_chat(jid, ev.Name or None, "group")
+        # ev.Name is a GroupName proto wrapper; store its .Name string.
+        name = getattr(getattr(ev, "Name", None), "Name", "") or None
+        self.store.ensure_chat(jid, name, "group")
 
     def _on_joined_group(self, client: NewClient, ev) -> None:
-        jid = _jid_str(getattr(ev, "JID", None)) or getattr(ev, "JID", None)
+        info = getattr(ev, "GroupInfo", None)
+        jid = _jid_str(getattr(info, "JID", None))
         if not jid:
             return
-        name = getattr(ev, "Name", None) or getattr(ev, "GroupName", None)
-        self.store.ensure_chat(str(jid), name or None, "group")
+        name = getattr(getattr(info, "GroupName", None), "Name", "") or None
+        self.store.ensure_chat(jid, name, "group")
 
     def _on_push_name(self, client: NewClient, ev) -> None:
         jid = _jid_str(ev.JID)
         if not jid:
             return
-        push = ev.Message or ev.NewPushName or None
+        # NewPushName is already a str; fall back to Message.Pushname.
+        push = (ev.NewPushName or getattr(ev.Message, "Pushname", "") or None)
         phone = jid.split("@", 1)[0] if jid.endswith("@s.whatsapp.net") else None
         self.store.upsert_contact(jid, phone=phone, push_name=push)
 
@@ -620,9 +643,23 @@ class ArchiveClient:
         self.media.submit(chat_id, msg.msg_id, media, msg.kind, downloader=downloader)
 
     # -------------------------------------------------------------- history
+    @staticmethod
+    def _is_history_revoke(w) -> bool:
+        pm = w.message.protocolMessage
+        return bool(pm.ListFields() and pm.type == ProtocolMessage.REVOKE)
+
     def _on_history(self, client: NewClient, ev) -> None:
         data = ev.Data
         n = 0
+        pending: list[tuple[str, str | None, object]] = []
+        batch_size = 200
+
+        def flush() -> None:
+            nonlocal n, pending
+            if pending:
+                n += self._flush_history_batch(client, pending)
+                pending = []
+
         for conv in data.conversations:
             chat_jid = conv.ID or None
             if not chat_jid or not chat_allowed(chat_jid, self.cfg.chats):
@@ -632,31 +669,36 @@ class ArchiveClient:
                 w = item.message
                 if not w.HasField("message"):
                     continue
-                try:
-                    n += self._handle_history_item(client, chat_jid, chat_name, w)
-                except Exception as exc:  # noqa: BLE001
-                    log.warning(
-                        "history item failed: %s: %s",
-                        type(exc).__name__, exc, exc_info=exc,
-                    )
+                if self._is_history_revoke(w):
+                    # Commit earlier messages first so the revocation sees
+                    # them in the right order.
+                    flush()
+                    try:
+                        n += self._handle_history_item(client, chat_jid, chat_name, w)
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "history revoke failed: %s: %s",
+                            type(exc).__name__, exc,
+                        )
+                    continue
+                pending.append((chat_jid, chat_name, w))
+                if len(pending) >= batch_size:
+                    flush()
+        flush()
         log.info("history sync chunk processed (%d messages)", n)
         self.store.add_event("history_sync", summary=f"{n} messages stored")
 
-    def _handle_history_item(self, client: NewClient, chat_jid, chat_name, w) -> int:
+    def _prepare_history_message(
+        self, chat_jid: str, chat_name: str | None, w
+    ) -> tuple[str, str | None, nz.NormalizedMessage, object, object] | None:
         key = w.key
         msg_id = key.ID
         if not msg_id:
-            return 0
+            return None
         item_chat = key.remoteJID or chat_jid
         from_me = bool(key.fromMe)
         sent_at = nz.iso_from_epoch(w.messageTimestamp)
         wa = w.message
-
-        pm = wa.protocolMessage
-        if pm.ListFields() and pm.type == ProtocolMessage.REVOKE:
-            actor = key.participant or None
-            self._handle_revoke(item_chat, actor, pm, sent_at, raw=None)
-            return 1
 
         kind, text, caption, media, quoted = extract_payload(wa)
         if w.messageStubType:
@@ -687,18 +729,85 @@ class ArchiveClient:
             }
         )
         if not msg:
-            return 0
-        chat_id = self.store.ensure_chat(item_chat, chat_name, msg.chat_kind)
-        self.store.store_message(msg)
-        if media is not None and msg.kind in ("image", "video", "audio", "sticker", "document"):
+            return None
+        return item_chat, chat_name, msg, media, wa
 
-            def downloader():
+    def _flush_history_batch(
+        self, client: NewClient, items: list[tuple[str, str | None, object]]
+    ) -> int:
+        """Normalize one batch, store it in one transaction, then queue media.
+
+        Media is only submitted after the database commit succeeds; history
+        policy in MediaProcessor.submit rejects skipped downloads before they
+        ever enter the worker queue.
+        """
+        if not items:
+            return 0
+        prepared = []
+        for chat_jid, chat_name, w in items:
+            try:
+                row = self._prepare_history_message(chat_jid, chat_name, w)
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "history item failed: %s: %s", type(exc).__name__, exc
+                )
+                continue
+            if row is not None:
+                prepared.append(row)
+        if not prepared:
+            return 0
+
+        chat_ids: dict[str, int | None] = {}
+        for item_chat, chat_name, msg, media, _wa in prepared:
+            if media is None or msg.kind not in (
+                "image", "video", "audio", "sticker", "document"
+            ):
+                continue
+            if item_chat not in chat_ids:
+                try:
+                    chat_ids[item_chat] = self.store.ensure_chat(
+                        item_chat, chat_name, msg.chat_kind
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("history chat ensure failed: %s", type(exc).__name__)
+                    chat_ids[item_chat] = None
+
+        ids = self.store.store_messages([row[2] for row in prepared])
+        stored = 0
+        for (item_chat, chat_name, msg, media, wa), row_id in zip(prepared, ids):
+            if not row_id:
+                log.warning("history item store failed msg=%s", msg.msg_id)
+                continue
+            stored += 1
+            if media is None or msg.kind not in (
+                "image", "video", "audio", "sticker", "document"
+            ):
+                continue
+            chat_id = chat_ids.get(item_chat)
+            if chat_id is None:
+                try:
+                    chat_id = self.store.ensure_chat(item_chat, chat_name, msg.chat_kind)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("history chat ensure failed: %s", type(exc).__name__)
+                    continue
+
+            def downloader(wa=wa):
                 return client.download_any(wa)
 
-            # History-sync media runs through the same pipeline, but the
-            # skip/age policy in media.py decides whether it downloads at all.
             self.media.submit(
                 chat_id, msg.msg_id, media, msg.kind,
                 downloader=downloader, is_history=True, sent_at=msg.sent_at,
             )
-        return 1
+        return stored
+
+    def _handle_history_item(self, client: NewClient, chat_jid, chat_name, w) -> int:
+        if self._is_history_revoke(w):
+            key = w.key
+            if not key.ID:
+                return 0
+            item_chat = key.remoteJID or chat_jid
+            sent_at = nz.iso_from_epoch(w.messageTimestamp)
+            actor = key.participant or None
+            self._handle_revoke(item_chat, actor, w.message.protocolMessage, sent_at, raw=None)
+            return 1
+        return self._flush_history_batch(client, [(chat_jid, chat_name, w)])

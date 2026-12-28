@@ -1,13 +1,19 @@
-# wparchive configuration
-# Storage root — never hard-coded in source; everything is derived from here.
+# wparchive configuration example
+# Top-level keys must stay before the first [section] header.
+session_db_name = "wparchive_neonize.db"   # Neonize session db inside <root>/session
+disk_warn_pct = 90                         # warn at this filesystem usage (%)
 
+# Storage root — never hard-coded in source; everything is derived from here.
 [storage]
 root = "/mnt/wparsiv"
-keep_backups_days = 336
+# Tiered backup retention (UTC): newest kept raw; others kept per hour/day/week
+# and compressed to .sqlite.gz.
+backup_keep_last = 24      # hourly backups for the last N hours (max)
+backup_keep_daily = 14     # daily backups for the last N days
+backup_keep_weekly = 8     # weekly backups for the last N ISO weeks
 
 [media]
 image_max_side = 1600
-image_format = "webp"
 image_quality = 78   # was 80: a few percent smaller photos, negligible visual change
 video_max_height = 720
 video_crf = 30       # was 28: smaller videos, still good quality
@@ -31,15 +37,14 @@ history_media_max_age_days = 14      # only used when skip_history_media = false
 host = "127.0.0.1"
 port = 8081
 
+[mcp]
+# Used only with: wparchive mcp --transport streamable-http
+host = "127.0.0.1"
+port = 8082
+
 [chats]
 # Empty include = archive ALL chats. Examples:
 #   include = ["120363012345678901@g.us", "15551234567@s.whatsapp.net"]
 #   exclude = ["status@broadcast"]
 include = []
 exclude = []
-
-# Neonize session database file name inside <root>/session (chmod 700)
-session_db_name = "wparchive_neonize.db"
-
-# Warn (log + events table) when the storage filesystem is used this much
-disk_warn_pct = 90

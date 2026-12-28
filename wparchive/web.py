@@ -180,6 +180,38 @@ select{max-width:170px}
 _TAB_KINDS = [("", "Tümü", "💬"), ("group", "Gruplar", "👥"),
               ("dm", "Kişiler", "👤"), ("channel", "Kanallar", "📢")]
 
+_MSG_KINDS = [
+    ("", "tüm türler"),
+    ("text", "💬 Mesaj"),
+    ("audio", "🎤 Sesli mesaj"),
+    ("document", "📄 Belge"),
+    ("media", "🖼️ Medya (resim/video/sticker)"),
+    ("image", "🖼️ Resim"),
+    ("video", "🎬 Video"),
+    ("sticker", "🩷 Sticker"),
+    ("reaction", "👍 Tepki"),
+    ("poll", "📊 Anket"),
+    ("location", "📍 Konum"),
+    ("contact", "👤 Kişi kartı"),
+    ("other", "📦 Diğer"),
+]
+_MSG_KIND_PATTERN = "^(?:" + "|".join(v for v, _ in _MSG_KINDS if v) + ")?$"
+_HAS_MEDIA_OPTS = [("", "medya: tümü"), ("yes", "medya dosyası var"), ("no", "medya dosyası yok")]
+
+
+def _msg_kind_options(selected: str = "") -> str:
+    return "".join(
+        f'<option value="{v}"{" selected" if (selected or "") == v else ""}>{label}</option>'
+        for v, label in _MSG_KINDS
+    )
+
+
+def _has_media_options(selected: str = "") -> str:
+    return "".join(
+        f'<option value="{v}"{" selected" if (selected or "") == v else ""}>{label}</option>'
+        for v, label in _HAS_MEDIA_OPTS
+    )
+
 def _kind_label(kind: str) -> str:
     return {"group": "👥 Grup", "dm": "👤 Kişi", "channel": "📢 Kanal",
             "status": "📢 Durum", "other": "💬 Diğer"}.get(kind, kind or "?")
@@ -234,7 +266,8 @@ def _page(title: str, content: str, active_chat: int | None, sidebar: str) -> HT
 
 
 def _filters_form(q: str, chat: str, sender: str, date_from: str, date_to: str,
-                  deleted: str, chats, senders, tab: str = "") -> str:
+                  deleted: str, chats, senders, tab: str = "",
+                  msg_kind: str = "", has_media: str = "") -> str:
     chat_opts = ['<option value="">tüm sohbetler</option>']
     for c in chats:
         sel = " selected" if str(c["id"]) == str(chat) else ""
@@ -250,18 +283,24 @@ def _filters_form(q: str, chat: str, sender: str, date_from: str, date_to: str,
         f'<option value="{v}"{" selected" if (deleted or "") == v else ""}>{label}</option>'
         for v, label in opts
     )
+    tab_opts = "".join(
+        f'<option value="{k}"{" selected" if (tab or "") == k else ""}>{label}</option>'
+        for k, label, _ in _TAB_KINDS
+    )
     return f"""
 <form class="filters" method="get" action="/">
- <input type="hidden" name="tab" value="{_esc(tab)}">
  <input name="q" placeholder="metin ara..." value="{_esc(q)}" autofocus size="24">
+ <select name="tab" title="sohbet türü">{tab_opts}</select>
+ <select name="msg_kind" title="mesaj türü">{_msg_kind_options(msg_kind)}</select>
  <select name="chat">{''.join(chat_opts)}</select>
  <select name="sender">{''.join(sender_opts)}</select>
+ <select name="has_media" title="medya dosyası">{_has_media_options(has_media)}</select>
  <input name="from" type="date" value="{_esc(date_from)}" title="başlangıç">
  <input name="to" type="date" value="{_esc(date_to)}" title="bitiş">
  <select name="deleted">{deleted_sel}</select>
  <button type="submit">Ara</button>
 </form>
-<div class="hint">İpucu: yalnızca "SİLİNDİ" etiketli mesajları görmek için silinmişler filtresini seçin.</div>
+<div class="hint">İpucu: mesaj türü, sohbet türü, gönderen/kişi, tarih, silinme ve arşivde medya dosyası olup olmadığına göre filtreleyin.</div>
 """
 
 
@@ -309,26 +348,32 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         from_: str = Query("", alias="from"),
         to: str = Query("", alias="to"),
         deleted: str = Query("", pattern="^[01]?$"),
-        tab: str = Query("", pattern="^(group|dm|channel|other)?$"),
+        tab: str = Query("", pattern="^(group|dm|channel|status|other)?$"),
+        msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
+        has_media: str = Query("", pattern="^(yes|no)?$"),
         page: int = Query(1, ge=1),
     ):
         deleted_flag = {"1": True, "0": False, "": None}[deleted]
+        has_media_flag = {"yes": True, "no": False, "": None}[has_media]
         f, t = _date_range_from_to(from_ or None, to or None)
         chats = store.list_chats()
         chats_tab = store.list_chats(kind=tab or None)
         senders = store.list_senders()
-        has_filter = any([q, chat, sender, from_, to, deleted, tab])
+        has_filter = any([q, chat, sender, from_, to, deleted, tab, msg_kind, has_media])
 
         if has_filter:
             rows = store.search(q=q or None, chat=chat or None, sender=sender or None,
                                 date_from=f, date_to=t, deleted=deleted_flag,
-                                kind=tab or None, page=page, page_size=PAGE_SIZE)
+                                kind=tab or None, msg_kind=msg_kind or None,
+                                has_media=has_media_flag, page=page, page_size=PAGE_SIZE)
             total = store.search_count(q=q or None, chat=chat or None, sender=sender or None,
                                        date_from=f, date_to=t, deleted=deleted_flag,
-                                       kind=tab or None)
+                                       kind=tab or None, msg_kind=msg_kind or None,
+                                       has_media=has_media_flag)
             pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
             pager = _pager({"q": q, "chat": chat, "sender": sender, "from": from_,
-                            "to": to, "deleted": deleted, "tab": tab}, page, pages)
+                            "to": to, "deleted": deleted, "tab": tab,
+                            "msg_kind": msg_kind, "has_media": has_media}, page, pages)
             items = "".join(_result_item(r) for r in rows) or '<div class="empty">Sonuç yok.</div>'
             body = (f'<div class="count">{total} sonuç · sayfa {page}/{pages}</div>'
                     + items + pager)
@@ -342,7 +387,8 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
 
         content = (
             '<div class="top"><h2>🔎 Arama</h2>'
-            + _filters_form(q, chat, sender, from_, to, deleted, chats_tab, senders, tab)
+            + _filters_form(q, chat, sender, from_, to, deleted, chats_tab, senders, tab,
+                            msg_kind, has_media)
             + '</div><div class="content">' + body + '</div>'
         )
         active_chat = int(chat) if str(chat).isdigit() else None
@@ -350,11 +396,20 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
                      _chat_sidebar(store, active_chat, tab=tab))
 
     @app.get("/view/{chat_id}", response_class=HTMLResponse)
-    def view_chat(chat_id: int, page: int = Query(1, ge=1)):
+    def view_chat(
+        chat_id: int,
+        page: int = Query(1, ge=1),
+        msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
+        has_media: str = Query("", pattern="^(yes|no)?$"),
+    ):
         chat = store.get_chat(chat_id)
         if not chat:
             raise HTTPException(404, "chat not found")
-        rows = store.chat_messages(chat_id, page, PAGE_SIZE)
+        has_media_flag = {"yes": True, "no": False, "": None}[has_media]
+        rows = store.chat_messages(
+            chat_id, page, PAGE_SIZE, msg_kind=msg_kind or None,
+            has_media=has_media_flag,
+        )
         name = chat["name"] or chat["jid"]
         bubbles: list[str] = []
         last_day = None
@@ -384,15 +439,24 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
                 f'{_media_preview(r)}'
                 f'</div></div>'
             )
+        next_qs = _qs(page=page + 1, msg_kind=msg_kind, has_media=has_media)
         more = (f'<div class="pager"><span></span>'
-                f'<a href="/view/{chat_id}?page={page + 1}">Daha eski mesajlar →</a></div>'
+                f'<a href="/view/{chat_id}?{next_qs}">Daha eski mesajlar →</a></div>'
                 if len(rows) == PAGE_SIZE else "")
         if page > 1:
-            newer = f'<a href="/view/{chat_id}?page={page - 1}">← Yeni mesajlar</a>'
-            more = f'<div class="pager">{newer}<a href="/view/{chat_id}?page={page + 1}">Eski mesajlar →</a></div>' if len(rows) == PAGE_SIZE else f'<div class="pager">{newer}<span></span></div>'
+            prev_qs = _qs(page=page - 1, msg_kind=msg_kind, has_media=has_media)
+            newer = f'<a href="/view/{chat_id}?{prev_qs}">← Yeni mesajlar</a>'
+            more = (f'<div class="pager">{newer}<a href="/view/{chat_id}?{next_qs}">Eski mesajlar →</a></div>'
+                    if len(rows) == PAGE_SIZE else f'<div class="pager">{newer}<span></span></div>')
+        view_form = (
+            f'<form class="filters" method="get" action="/view/{chat_id}">'
+            f'<select name="msg_kind" title="mesaj türü">{_msg_kind_options(msg_kind)}</select>'
+            f'<select name="has_media" title="medya dosyası">{_has_media_options(has_media)}</select>'
+            f'<button type="submit">Filtrele</button></form>'
+        )
         body_html = (
             f'<div class="top"><h2>{"👥" if chat["kind"] == "group" else "👤"} {_esc(name)}</h2>'
-            f'<div class="hint">{_esc(chat["jid"])}</div></div>'
+            f'<div class="hint">{_esc(chat["jid"])}</div>{view_form}</div>'
             f'<div class="content">'
             + ("".join(bubbles) or '<div class="empty">Bu sohbette henüz mesaj yok.</div>')
             + more
@@ -409,20 +473,25 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         to: str = Query("", alias="to"),
         deleted: int = Query(-1, ge=-1, le=1),
         kind: str = Query("", pattern="^(group|dm|channel|other|status)?$"),
+        msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
+        has_media: int = Query(-1, ge=-1, le=1),
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
     ):
         deleted_flag = None if deleted < 0 else bool(deleted)
+        has_media_flag = None if has_media < 0 else bool(has_media)
         f, t = _date_range_from_to(from_ or None, to or None)
         rows = store.search(
             q=q or None, chat=chat or None, sender=sender or None,
             date_from=f, date_to=t, deleted=deleted_flag,
-            kind=kind or None, page=page, page_size=page_size,
+            kind=kind or None, msg_kind=msg_kind or None,
+            has_media=has_media_flag, page=page, page_size=page_size,
         )
         total = store.search_count(
             q=q or None, chat=chat or None, sender=sender or None,
             date_from=f, date_to=t, deleted=deleted_flag,
-            kind=kind or None,
+            kind=kind or None, msg_kind=msg_kind or None,
+            has_media=has_media_flag,
         )
         return JSONResponse(
             {"page": page, "count": len(rows), "total": total,
@@ -437,11 +506,21 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         )
 
     @app.get("/chat/{chat_id}")
-    def chat_page(chat_id: int, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200)):
+    def chat_page(
+        chat_id: int,
+        page: int = Query(1, ge=1),
+        page_size: int = Query(50, ge=1, le=200),
+        msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
+        has_media: int = Query(-1, ge=-1, le=1),
+    ):
         chat = store.get_chat(chat_id)
         if not chat:
             raise HTTPException(404, "chat not found")
-        rows = store.chat_messages(chat_id, page, page_size)
+        has_media_flag = None if has_media < 0 else bool(has_media)
+        rows = store.chat_messages(
+            chat_id, page, page_size, msg_kind=msg_kind or None,
+            has_media=has_media_flag,
+        )
         return JSONResponse(
             {"chat": dict(chat), "page": page,
              "messages": [_row_json(r, cfg.storage.root) for r in rows]}

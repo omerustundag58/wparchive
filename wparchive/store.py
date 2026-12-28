@@ -96,12 +96,37 @@ CREATE INDEX IF NOT EXISTS idx_messages_chat_time ON messages(chat_id, sent_at);
 CREATE INDEX IF NOT EXISTS idx_messages_time ON messages(sent_at);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_jid);
 CREATE INDEX IF NOT EXISTS idx_messages_media ON messages(media_sha256);
-CREATE INDEX IF NOT EXISTS idx_messages_deleted ON messages(is_deleted);
--- serves "is_deleted = ?" filters with ORDER BY sent_at (no temp sort)
+-- serves "is_deleted = ?" filters with ORDER BY sent_at (no temp sort);
+-- supersedes the old single-column idx_messages_deleted
 CREATE INDEX IF NOT EXISTS idx_messages_deleted_time ON messages(is_deleted, sent_at);
 """
 
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Message-kind filter aliases. "media" groups the visual media kinds; voice
+# messages (audio) and documents stay separate because they are filterable on
+# their own in every interface.
+MESSAGE_KIND_FILTERS = (
+    "media", "text", "audio", "document", "image", "video", "sticker",
+    "reaction", "poll", "location", "contact", "other",
+)
+_MESSAGE_KIND_GROUPS = {"media": ("image", "video", "sticker")}
+
+
+def _message_kind_condition(msg_kind: str | None) -> tuple[str | None, list]:
+    if not msg_kind:
+        return None, []
+    values = _MESSAGE_KIND_GROUPS.get(msg_kind, (msg_kind,))
+    if len(values) == 1:
+        return "messages.kind = ?", [values[0]]
+    placeholders = ",".join("?" for _ in values)
+    return f"messages.kind IN ({placeholders})", list(values)
+
+
+def _has_media_condition(has_media: bool | None) -> str | None:
+    if has_media is None:
+        return None
+    return "messages.media_sha256 IS NOT NULL" if has_media else "messages.media_sha256 IS NULL"
 
 
 class _SearchClauses(NamedTuple):
@@ -110,6 +135,14 @@ class _SearchClauses(NamedTuple):
     clause: str           # full WHERE body ("fts MATCH ?" + filters, or "1=1")
     params: list          # parameter values in order: [fts_param?, *filter params]
     fts_join: str         # " JOIN messages_fts ..." when a MATCH is active, else ""
+    filter_params: list   # parameter values for conds only (no FTS parameter)
+
+
+def _like_pattern(value: str) -> str:
+    """Escape LIKE wildcards so fallback search matches the literal query."""
+    return "%" + (
+        value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+    ) + "%"
 
 
 class Store:
@@ -132,6 +165,9 @@ class Store:
         with self._lock, self._conn:
             self._conn.executescript(SCHEMA)
             self._migrate_chat_kinds()
+            # Drop the redundant single-column index on existing databases;
+            # idx_messages_deleted_time covers the same queries.
+            self._conn.execute("DROP INDEX IF EXISTS idx_messages_deleted")
 
     def _migrate_chat_kinds(self) -> None:
         """Rebuild chats.kind CHECK to include 'channel' (SQLite needs a table rebuild)."""
@@ -239,10 +275,50 @@ class Store:
         with self._tx() as conn:
             return self._store_message_tx(conn, msg, media_sha256)
 
+    def store_messages(self, messages: list[NormalizedMessage]) -> list[int]:
+        """Insert/merge a batch in one transaction. Returns row ids in order.
+
+        Chat ids are cached within the batch. If the batch fails for any
+        reason, the transaction is rolled back and each message is retried
+        individually; failed rows get id 0 so the remaining messages still
+        land.
+        """
+        if not messages:
+            return []
+        try:
+            with self._tx() as conn:
+                cache: dict[str, int] = {}
+                return [self._store_message_tx(conn, m, chat_cache=cache) for m in messages]
+        except Exception:  # noqa: BLE001 - fall back to per-row isolation
+            ids: list[int] = []
+            for m in messages:
+                try:
+                    ids.append(self.store_message(m))
+                except Exception:  # noqa: BLE001 - one bad row must not drop the rest
+                    ids.append(0)
+            return ids
+
     def _store_message_tx(
-        self, conn: sqlite3.Connection, msg: NormalizedMessage, media_sha256: str | None = None
+        self,
+        conn: sqlite3.Connection,
+        msg: NormalizedMessage,
+        media_sha256: str | None = None,
+        chat_cache: dict[str, int] | None = None,
     ) -> int:
-        chat_id = self._ensure_chat(conn, msg.chat_jid, msg.chat_name, msg.chat_kind)
+        chat_id = chat_cache.get(msg.chat_jid) if chat_cache is not None else None
+        if chat_id is None:
+            chat_id = self._ensure_chat(conn, msg.chat_jid, msg.chat_name, msg.chat_kind)
+            if chat_cache is not None:
+                chat_cache[msg.chat_jid] = chat_id
+        elif msg.chat_name or msg.chat_kind:
+            # Cached chat id: still apply a later message's name/kind when
+            # the first item in the batch did not carry them.
+            conn.execute(
+                """UPDATE chats SET name = COALESCE(?, name),
+                                    kind = COALESCE(kind, ?)
+                   WHERE id = ?""",
+                (msg.chat_name, msg.chat_kind, chat_id),
+            )
         if msg.sender_jid and msg.sender_name:
             self._upsert_contact_tx(
                 conn, msg.sender_jid, push_name=msg.sender_name
@@ -466,6 +542,8 @@ class Store:
         date_to: str | None,
         deleted: bool | None,
         kind: str | None,
+        msg_kind: str | None = None,
+        has_media: bool | None = None,
     ) -> _SearchClauses:
         """Single source of truth for the WHERE/JOIN SQL of search() and
         search_count(), so the two can never drift apart.
@@ -484,7 +562,7 @@ class Store:
                 fts_cond, fts_param = "messages_fts MATCH ?", terms
             else:
                 conds.append("messages.text LIKE ? ESCAPE '\\'")
-                cparams.append("%" + q.replace("\\", "\\\\").replace("%", r"\%") + "%")
+                cparams.append(_like_pattern(q))
         if chat is not None:
             if isinstance(chat, int) or str(chat).isdigit():
                 conds.append("messages.chat_id = ?")
@@ -507,6 +585,13 @@ class Store:
         if kind:
             conds.append("chats.kind = ?")
             cparams.append(kind)
+        mk_cond, mk_params = _message_kind_condition(msg_kind)
+        if mk_cond:
+            conds.append(mk_cond)
+            cparams.extend(mk_params)
+        hm_cond = _has_media_condition(has_media)
+        if hm_cond:
+            conds.append(hm_cond)
         clause = " AND ".join(([fts_cond] if fts_cond else []) + conds) or "1=1"
         params = [*([fts_param] if fts_cond else []), *cparams]
         return _SearchClauses(
@@ -517,6 +602,7 @@ class Store:
                 " JOIN messages_fts ON messages_fts.rowid = messages.id"
                 if fts_cond else ""
             ),
+            filter_params=cparams,
         )
 
     def search(
@@ -528,10 +614,14 @@ class Store:
         date_to: str | None = None,
         deleted: bool | None = None,
         kind: str | None = None,
+        msg_kind: str | None = None,
+        has_media: bool | None = None,
         page: int = 1,
         page_size: int = 50,
     ) -> list[sqlite3.Row]:
-        sc = self._compile_search_clauses(q, chat, sender, date_from, date_to, deleted, kind)
+        sc = self._compile_search_clauses(
+            q, chat, sender, date_from, date_to, deleted, kind, msg_kind, has_media
+        )
         join = (
             "FROM messages JOIN chats ON chats.id = messages.chat_id "
             "LEFT JOIN media ON media.sha256 = messages.media_sha256"
@@ -550,7 +640,7 @@ class Store:
                 ).fetchall()
         except sqlite3.OperationalError:
             # FTS syntax problem -> fall back to LIKE substring search
-            like = f"%{q}%" if q else None
+            like = _like_pattern(q) if q else None
             fallback_where = " AND ".join(
                 ["messages.text LIKE ? ESCAPE '\\'"]
                 + (sc.conds if sc.conds else ["1=1"])
@@ -564,12 +654,48 @@ class Store:
             )
             with self._lock:
                 return self._conn.execute(
-                    sql, [like, *sc.conds, page_size, offset]
+                    sql, [like, *sc.filter_params, page_size, offset]
                 ).fetchall()
 
     def count_messages(self) -> int:
         with self._lock:
             return int(self._conn.execute("SELECT COUNT(*) AS c FROM messages").fetchone()["c"])
+
+    def count_chats(self) -> int:
+        with self._lock:
+            return int(self._conn.execute("SELECT COUNT(*) AS c FROM chats").fetchone()["c"])
+
+    def count_deleted(self) -> int:
+        with self._lock:
+            return int(self._conn.execute(
+                "SELECT COUNT(*) AS c FROM messages WHERE is_deleted = 1"
+            ).fetchone()["c"])
+
+    def earliest_message_sent_at(self) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT MIN(sent_at) AS t FROM messages").fetchone()
+            return row["t"] if row and row["t"] else None
+
+    def message_date_range(self) -> tuple[str | None, str | None]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MIN(sent_at) AS first, MAX(sent_at) AS last FROM messages"
+            ).fetchone()
+            return ((row["first"] or None), (row["last"] or None)) if row else (None, None)
+
+    def media_stats(self) -> dict:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT COUNT(*) AS count,
+                          COALESCE(SUM(orig_size), 0) AS orig_bytes,
+                          COALESCE(SUM(stored_size), 0) AS stored_bytes
+                   FROM media"""
+            ).fetchone()
+            return {
+                "count": int(row["count"]),
+                "orig_bytes": int(row["orig_bytes"]),
+                "stored_bytes": int(row["stored_bytes"]),
+            }
 
     def search_count(
         self,
@@ -580,6 +706,8 @@ class Store:
         date_to: str | None = None,
         deleted: bool | None = None,
         kind: str | None = None,
+        msg_kind: str | None = None,
+        has_media: bool | None = None,
     ) -> int:
         """Mirror search() filters; return total rows matching them.
 
@@ -588,14 +716,16 @@ class Store:
         (No LEFT JOIN media here: it cannot change COUNT(*) and the count
         stays cheaper without it.)
         """
-        sc = self._compile_search_clauses(q, chat, sender, date_from, date_to, deleted, kind)
+        sc = self._compile_search_clauses(
+            q, chat, sender, date_from, date_to, deleted, kind, msg_kind, has_media
+        )
         sql = f"SELECT COUNT(*) FROM messages JOIN chats ON chats.id = messages.chat_id{sc.fts_join} WHERE {sc.clause}"
         try:
             with self._lock:
                 raw = self._conn.execute(sql, sc.params).fetchone()
                 return int(raw[0])
         except sqlite3.OperationalError:
-            like = f"%{q}%" if q else None
+            like = _like_pattern(q) if q else None
             fallback_where = " AND ".join(
                 ["messages.text LIKE ? ESCAPE '\\'"]
                 + (sc.conds if sc.conds else ["1=1"])
@@ -603,7 +733,7 @@ class Store:
             with self._lock:
                 raw = self._conn.execute(
                     f"SELECT COUNT(*) FROM messages JOIN chats ON chats.id = messages.chat_id WHERE {fallback_where}",
-                    [like, *sc.conds],
+                    [like, *sc.filter_params],
                 ).fetchone()
                 return int(raw[0])
 
@@ -621,27 +751,33 @@ class Store:
                 (limit,),
             ).fetchall()
 
-    def recent(self, limit: int = 60, kind: str | None = None) -> list[sqlite3.Row]:
+    def recent(self, limit: int = 60, kind: str | None = None,
+               msg_kind: str | None = None, has_media: bool | None = None) -> list[sqlite3.Row]:
+        conds: list[str] = []
+        params: list = []
+        if kind:
+            conds.append("chats.kind = ?")
+            params.append(kind)
+        mk_cond, mk_params = _message_kind_condition(msg_kind)
+        if mk_cond:
+            conds.append(mk_cond)
+            params.extend(mk_params)
+        hm_cond = _has_media_condition(has_media)
+        if hm_cond:
+            conds.append(hm_cond)
+        where = " WHERE " + " AND ".join(conds) if conds else ""
+        params.append(limit)
         with self._lock:
-            if kind:
-                return self._conn.execute(
-                    """SELECT messages.*, chats.jid AS chat_jid, chats.name AS chat_name,
-                              chats.kind AS chat_kind,
-                              media.path AS media_path, media.mime AS media_mime
-                       FROM messages JOIN chats ON chats.id = messages.chat_id
-                       LEFT JOIN media ON media.sha256 = messages.media_sha256
-                       WHERE chats.kind = ?
-                       ORDER BY messages.sent_at DESC, messages.id DESC LIMIT ?""",
-                    (kind, limit),
-                ).fetchall()
             return self._conn.execute(
                 """SELECT messages.*, chats.jid AS chat_jid, chats.name AS chat_name,
                           chats.kind AS chat_kind,
                           media.path AS media_path, media.mime AS media_mime
                    FROM messages JOIN chats ON chats.id = messages.chat_id
                    LEFT JOIN media ON media.sha256 = messages.media_sha256
-                   ORDER BY messages.sent_at DESC, messages.id DESC LIMIT ?""",
-                (limit,),
+                   """
+                + where
+                + " ORDER BY messages.sent_at DESC, messages.id DESC LIMIT ?",
+                params,
             ).fetchall()
 
     def get_chat(self, chat_id: int) -> sqlite3.Row | None:
@@ -668,7 +804,8 @@ class Store:
             ).fetchall()
 
     def chat_messages(
-        self, chat_id: int, page: int = 1, page_size: int = 50
+        self, chat_id: int, page: int = 1, page_size: int = 50,
+        msg_kind: str | None = None, has_media: bool | None = None,
     ) -> list[sqlite3.Row]:
         """One page of a chat's history: page 1 = the NEWEST page_size
         messages, ascending inside the page; ?page=N walks back in time.
@@ -680,15 +817,25 @@ class Store:
         query is gone.
         """
         page = max(1, page)
+        conds = ["messages.chat_id = ?"]
+        params: list = [chat_id]
+        mk_cond, mk_params = _message_kind_condition(msg_kind)
+        if mk_cond:
+            conds.append(mk_cond)
+            params.extend(mk_params)
+        hm_cond = _has_media_condition(has_media)
+        if hm_cond:
+            conds.append(hm_cond)
+        params.extend([page_size, (page - 1) * page_size])
         with self._lock:
             rows = self._conn.execute(
                 """SELECT messages.*, media.path AS media_path, media.mime AS media_mime,
                           media.compressed AS media_compressed
                    FROM messages LEFT JOIN media ON media.sha256 = messages.media_sha256
-                   WHERE messages.chat_id = ?
+                   WHERE """ + " AND ".join(conds) + """
                    ORDER BY messages.sent_at DESC, messages.id DESC
                    LIMIT ? OFFSET ?""",
-                (chat_id, page_size, (page - 1) * page_size),
+                params,
             ).fetchall()
             rows.reverse()  # page reads newest->oldest; display wants ascending
             return rows

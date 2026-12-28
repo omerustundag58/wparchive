@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import mimetypes
+import os
 import shutil
 import subprocess
 import tempfile
@@ -255,25 +256,164 @@ def _is_history_key(is_history: bool) -> str:
     return "history" if is_history else "live"
 
 
+class DownloadLimiter:
+    """Shared, serialized download gate with independent live/history pacing.
+
+    One instance is owned by ArchiveClient and reused across reconnects so a
+    fresh MediaProcessor/neonize client does not reset the rate limits.
+
+    - The download lock is acquired BEFORE pacing waits, so spacing is exact
+      even with several workers/processors.
+    - Pacing sleeps without holding the state lock; token bucket refill is
+      recomputed on wake-up.
+    - A timed-out downloader keeps the download lock held in its daemon
+      thread until the real call finishes. While it is stuck, new downloads
+      fail fast; once it returns, the lock is released and the limiter
+      recovers automatically.
+    """
+
+    def __init__(self, live_cap: int, history_cap: int):
+        self._state_lock = threading.Lock()
+        self._download_lock = threading.Lock()
+        self._stuck = False
+        self._buckets = {
+            "live": [float(live_cap), time.monotonic()],
+            "history": [float(history_cap), time.monotonic()],
+        }
+        self._last_call = {"live": 0.0, "history": 0.0}
+
+    def is_stuck(self) -> bool:
+        with self._state_lock:
+            return self._stuck
+
+    def _acquire(self) -> None:
+        while True:
+            if self.is_stuck():
+                raise RuntimeError(
+                    "previous media download is still running after timeout"
+                )
+            if self._download_lock.acquire(timeout=0.05):
+                return
+
+    def _wait_for_slot(self, key: str, interval: float, cap: int) -> None:
+        while True:
+            with self._state_lock:
+                now = time.monotonic()
+                last = self._last_call[key]
+                wait_spacing = max(0.0, interval - (now - last))
+                tokens, refill_at = self._buckets[key]
+                tokens = min(
+                    float(cap), tokens + max(0.0, now - refill_at) * cap / 60.0
+                )
+                self._buckets[key] = [tokens, now]
+                wait_token = 0.0 if tokens >= 1.0 else (1.0 - tokens) * 60.0 / cap
+                wait = max(wait_spacing, wait_token)
+                if wait <= 0.0:
+                    self._buckets[key] = [tokens - 1.0, now]
+                    return
+            time.sleep(wait)
+
+    def download(
+        self,
+        key: str,
+        interval: float,
+        cap: int,
+        timeout: float,
+        downloader,
+    ) -> bytes | None:
+        if cap < 1:
+            raise ValueError(
+                f"media max_{key}_per_minute={cap} is invalid; "
+                "the per-minute download budget needs >= 1"
+            )
+        self._acquire()
+        lock_transferred = False
+        try:
+            self._wait_for_slot(key, interval, cap)
+            done = threading.Event()
+            outcome: list[tuple[str, object]] = []
+            finish_lock = threading.Lock()
+            finished = False
+            abandoned = False
+
+            def target() -> None:
+                nonlocal finished, abandoned
+                try:
+                    outcome.append(("ok", downloader()))
+                except BaseException as exc:  # noqa: BLE001 - re-raised in caller
+                    outcome.append(("err", exc))
+                finally:
+                    with finish_lock:
+                        finished = True
+                        was_abandoned = abandoned
+                    with self._state_lock:
+                        self._last_call[key] = time.monotonic()
+                        if was_abandoned:
+                            self._stuck = False
+                    if was_abandoned:
+                        log.info(
+                            "timed-out media download finished; "
+                            "download limiter recovered (key=%s)", key,
+                        )
+                    done.set()
+                    if was_abandoned:
+                        self._download_lock.release()
+
+            worker = threading.Thread(target=target, name="wpmedia-dl", daemon=True)
+            worker.start()
+            timed_out = False
+            if not done.wait(timeout):
+                with finish_lock:
+                    if not finished:
+                        abandoned = True
+                        timed_out = True
+                        with self._state_lock:
+                            self._stuck = True
+            if timed_out:
+                # The daemon thread still owns the download lock and will
+                # release it (and clear _stuck) when the real call returns.
+                lock_transferred = True
+                log.warning(
+                    "media download timed out after %.0fs key=%s; "
+                    "holding lock until the call finishes",
+                    timeout, key,
+                )
+                raise TimeoutError(f"media download exceeded {timeout:.0f}s")
+            done.wait()
+            status, payload = outcome[0]
+            if status == "err":
+                raise payload
+            return payload
+        finally:
+            if not lock_transferred:
+                self._download_lock.release()
+
+
 class MediaProcessor:
     """ThreadPool-based media worker. Downloads via the neonize client are
     serialized with a lock (FFI safety); compression runs in parallel."""
 
-    def __init__(self, cfg: Config, store: Store, logger=None):
+    def __init__(self, cfg: Config, store: Store, logger=None,
+                 limiter: DownloadLimiter | None = None):
         self.cfg = cfg
         self.store = store
         self.log = logger or log
-        self._download_lock = threading.Lock()
-        self._bucket_lock = threading.Lock()
-        self._buckets = {
-            "live": [float(cfg.media.max_live_per_minute), time.monotonic()],
-            "history": [float(cfg.media.max_history_per_minute), time.monotonic()],
-        }
-        self._last_call = {"live": 0.0, "history": 0.0}
+        self.limiter = limiter or DownloadLimiter(
+            int(cfg.media.max_live_per_minute),
+            int(cfg.media.max_history_per_minute),
+        )
         self._history_skipped = 0
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, cfg.media.workers), thread_name_prefix="wpmedia"
         )
+
+    @property
+    def _buckets(self):
+        return self.limiter._buckets
+
+    @property
+    def _last_call(self):
+        return self.limiter._last_call
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)
@@ -288,12 +428,21 @@ class MediaProcessor:
         downloader=None,
         is_history: bool = False,
         sent_at: str | None = None,
-    ) -> None:
-        """Queue a download/compress job; DB update happens when it finishes."""
+    ) -> bool:
+        """Queue a download/compress job; DB update happens when it finishes.
+
+        History-sync media that policy says to skip is rejected here before
+        it ever reaches the worker queue (process_job keeps the same check as
+        a defensive fallback for direct calls). Returns True if queued.
+        """
+        if is_history and raw_bytes is None and not self._history_media_allowed(sent_at):
+            self._record_history_skip(msg_id)
+            return False
         self._executor.submit(
             self._process_safe, chat_id, msg_id, media, msg_kind, raw_bytes,
             downloader, is_history, sent_at,
         )
+        return True
 
     # ------------------------------------------------------- history policy
     def _history_media_allowed(self, sent_at: str | None) -> bool:
@@ -331,9 +480,6 @@ class MediaProcessor:
         #   2) token bucket: at most max_*_per_minute requests per minute —
         #      the bucket starts full, refills at cap/60 tokens per second
         #      and every request spends one token.
-        # Sleeping while holding _bucket_lock is fine: downloads are
-        # serialized by _download_lock anyway, and the two throttles for a
-        # class must not race.
         key = _is_history_key(is_history)
         interval = (
             self.cfg.media.min_interval_history
@@ -345,70 +491,9 @@ class MediaProcessor:
             if is_history
             else self.cfg.media.max_live_per_minute
         )
-        if cap < 1:
-            # cap=0 would block forever (and divide by zero below) — that is
-            # a configuration error, not something to wait out silently.
-            raise ValueError(
-                f"media max_{key}_per_minute={cap} is invalid; "
-                "the per-minute download budget needs >= 1"
-            )
-        with self._bucket_lock:
-            # 1) spacing: honor the class's min_interval since its last call
-            now = time.monotonic()
-            wait = interval - (now - self._last_call[key])
-            if wait > 0:
-                time.sleep(wait)
-                now = time.monotonic()
-            # 2) token bucket: credit tokens accrued since the last refill
-            tokens, refill_at = self._buckets[key]
-            tokens = min(float(cap), tokens + max(0.0, now - refill_at) * cap / 60.0)
-            refill_at = now
-            if tokens < 1.0:
-                # budget spent: block until one token has accrued
-                time.sleep((1.0 - tokens) * 60.0 / cap)
-                tokens = 1.0
-            now = time.monotonic()
-            self._buckets[key] = [tokens - 1.0, now]
-        with self._download_lock:
-            try:
-                return self._download_with_timeout(downloader)
-            finally:
-                # spacing anchor: the moment the previous download returned
-                # (set after the call so a slow body cannot eat into the
-                # next call's spacing). Atomic float write; readers hold
-                # _bucket_lock.
-                self._last_call[key] = time.monotonic()
-
-    def _download_with_timeout(self, downloader) -> bytes | None:
-        """Run the blocking downloader call under a hard watchdog.
-
-        neonize's download_any has no timeout of its own (the Go side uses
-        context.Background() and whatsmeow's HTTP client sets none), so a
-        stalled CDN GET could otherwise pin a worker forever. The watchdog
-        bounds the wait; an abandoned call keeps running in its daemon thread
-        with its result ignored — the message is then stored without media.
-        """
-        outcome: list[tuple[str, object]] = []
-        done = threading.Event()
-
-        def target() -> None:
-            try:
-                outcome.append(("ok", downloader()))
-            except BaseException as exc:  # noqa: BLE001 - re-raised below
-                outcome.append(("err", exc))
-            finally:
-                done.set()
-
-        worker = threading.Thread(target=target, name="wpmedia-dl", daemon=True)
-        worker.start()
-        if not done.wait(self.cfg.media.download_timeout):
-            raise TimeoutError(
-                f"media download exceeded {self.cfg.media.download_timeout:.0f}s"
-            )
-        kind, payload = outcome[0]
-        if kind == "err":
-            raise payload
-        return payload
+        return self.limiter.download(
+            key, interval, cap, self.cfg.media.download_timeout, downloader
+        )
 
     def _process_safe(
         self, chat_id, msg_id, media, msg_kind, raw_bytes, downloader,
@@ -519,12 +604,24 @@ class MediaProcessor:
         subdir = self.cfg.storage.media_dir / digest[:2]
         subdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = subdir / f"{digest}.{ext}"
-        tmp_path = path.with_suffix(path.suffix + ".part")
-        with open(tmp_path, "wb") as fh:
-            fh.write(data)
-            fh.flush()
-        tmp_path.chmod(0o600)
-        tmp_path.replace(path)
+        tmp_path: Path | None = None
+        try:
+            # Unique temp file per writer: two jobs for the same sha256 may
+            # run in parallel and must never share a .part file.
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=subdir, prefix=f".{digest}.", suffix=".part",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            tmp_path.chmod(0o600)
+            tmp_path.replace(path)
+        except BaseException:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
         return path
 
 

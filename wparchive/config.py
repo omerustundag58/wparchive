@@ -6,6 +6,7 @@ from the config file (default: package-side config.toml).
 
 from __future__ import annotations
 
+import logging
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -16,7 +17,9 @@ DEFAULT_CONFIG_PATH = BASE_DIR / "config.toml"
 
 DEFAULTS = {
     "session_db_name": "wparchive_neonize.db",
-    "keep_backups_days": 14,
+    "backup_keep_last": 24,
+    "backup_keep_daily": 14,
+    "backup_keep_weekly": 8,
     "image_max_side": 1600,
     "image_format": "webp",
     "image_quality": 78,
@@ -26,6 +29,8 @@ DEFAULTS = {
     "strip_gps": True,
     "host": "127.0.0.1",
     "port": 8080,
+    "mcp_host": "127.0.0.1",
+    "mcp_port": 8082,
     "include": [],
     "exclude": [],
     "media_workers": 2,
@@ -48,10 +53,31 @@ def _nested(d: dict, section: str, key: str, fallback):
     return fallback
 
 
+def _top_level(d: dict, key: str, fallback):
+    """Read a top-level config key, tolerating the legacy placement where
+    session_db_name / disk_warn_pct accidentally appeared under [chats]."""
+    if key in d:
+        return d[key]
+    for section in ("chats", "storage"):
+        sec = d.get(section)
+        if isinstance(sec, dict) and key in sec:
+            logging.getLogger("wparchive.config").warning(
+                "config key %r found under [%s]; move it to the top level "
+                "(before the first [section] header)", key, section,
+            )
+            return sec[key]
+    return fallback
+
+
 @dataclass
 class StorageConfig:
     root: Path
+    # Legacy key, kept so old config files still load; backup.py uses the
+    # tiered policy below instead.
     keep_backups_days: int = 14
+    backup_keep_last: int = 24
+    backup_keep_daily: int = 14
+    backup_keep_weekly: int = 8
 
     @property
     def db_path(self) -> Path:
@@ -118,6 +144,12 @@ class WebConfig:
 
 
 @dataclass
+class McpConfig:
+    host: str = "127.0.0.1"
+    port: int = 8082
+
+
+@dataclass
 class ChatsConfig:
     include: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)
@@ -131,6 +163,7 @@ class Config:
     chats: ChatsConfig
     session_db_name: str = "wparchive_neonize.db"
     disk_warn_pct: int = 90
+    mcp: McpConfig = field(default_factory=McpConfig)
 
     @property
     def session_db_path(self) -> Path:
@@ -148,8 +181,15 @@ def load_config(path: str | Path | None = None) -> Config:
     root = os.environ.get("WPARSIV_ROOT") or _nested(data, "storage", "root", "/mnt/wparsiv")
     storage = StorageConfig(
         root=Path(root),
-        keep_backups_days=int(
-            _nested(data, "storage", "keep_backups_days", DEFAULTS["keep_backups_days"])
+        keep_backups_days=int(_nested(data, "storage", "keep_backups_days", 14)),
+        backup_keep_last=int(
+            _nested(data, "storage", "backup_keep_last", DEFAULTS["backup_keep_last"])
+        ),
+        backup_keep_daily=int(
+            _nested(data, "storage", "backup_keep_daily", DEFAULTS["backup_keep_daily"])
+        ),
+        backup_keep_weekly=int(
+            _nested(data, "storage", "backup_keep_weekly", DEFAULTS["backup_keep_weekly"])
         ),
     )
     # Legacy single rate-limit key: still honored when the split keys are
@@ -202,13 +242,18 @@ def load_config(path: str | Path | None = None) -> Config:
         include=[str(x) for x in _nested(data, "chats", "include", DEFAULTS["include"])],
         exclude=[str(x) for x in _nested(data, "chats", "exclude", DEFAULTS["exclude"])],
     )
+    mcp = McpConfig(
+        host=str(_nested(data, "mcp", "host", DEFAULTS["mcp_host"])),
+        port=int(_nested(data, "mcp", "port", DEFAULTS["mcp_port"])),
+    )
     return Config(
         storage=storage,
         media=media,
         web=web,
         chats=chats,
-        session_db_name=str(data.get("session_db_name", DEFAULTS["session_db_name"])),
-        disk_warn_pct=int(data.get("disk_warn_pct", DEFAULTS["disk_warn_pct"])),
+        mcp=mcp,
+        session_db_name=str(_top_level(data, "session_db_name", DEFAULTS["session_db_name"])),
+        disk_warn_pct=int(_top_level(data, "disk_warn_pct", DEFAULTS["disk_warn_pct"])),
     )
 
 
