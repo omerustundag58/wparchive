@@ -39,12 +39,16 @@ def day_bounds(day: date) -> tuple[str, str]:
     )
 
 
-def _media_markdown(row, storage_root: Path) -> str:
+def _media_markdown(row, storage) -> str:
     media_path = row["media_path"] if "media_path" in row.keys() else None
     if not media_path:
         return ""
-    rel = Path(media_path).relative_to(storage_root)
-    name = Path(media_path).name
+    resolved = storage.resolve_media_path(media_path)
+    try:
+        rel = resolved.relative_to(storage.root)
+    except ValueError:
+        rel = Path("media", resolved.parent.name, resolved.name)
+    name = resolved.name
     return f"[📎 {name}](../../{rel.as_posix()})"
 
 
@@ -88,7 +92,7 @@ def export_day(store: Store, cfg: Config, day: date) -> list[Path]:
             hh_mm = local.strftime("%H:%M") if local else "--:--"
             sender = row["sender_name"] or row["sender_jid"] or "?"
             body = row["text"] or row["caption"] or ""
-            link = _media_markdown(row, cfg.storage.root)
+            link = _media_markdown(row, cfg.storage)
             if row["kind"] == "image":
                 body = body or "📷 foto"
             elif row["kind"] in ("video", "audio", "document", "sticker") and not body:

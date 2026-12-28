@@ -533,7 +533,7 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         rec = store.get_media(sha256)
         if not rec:
             raise HTTPException(404, "media not found")
-        path = Path(rec["path"])
+        path = cfg.storage.resolve_media_path(rec["path"])
         if not path.is_file():
             raise HTTPException(404, "media file missing")
         return FileResponse(path, media_type=rec["mime"] or "application/octet-stream",

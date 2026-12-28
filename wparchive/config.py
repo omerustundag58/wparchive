@@ -103,6 +103,30 @@ class StorageConfig:
     def tmp_dir(self) -> Path:
         return self.root / "tmp"
 
+    def resolve_media_path(self, stored_path: str | Path) -> Path:
+        """Resolve a media path stored in the DB.
+
+        New rows store paths under the current root, but archives restored
+        from another root still carry absolute paths such as
+        ``/mnt/wparsiv/media/ab/<sha>.webp``. If the stored path is missing,
+        fall back to the same ``media/...`` tail under the configured
+        ``media_dir``.
+        """
+        path = Path(stored_path)
+        if not path.is_absolute():
+            path = self.root / path
+        if path.is_file():
+            return path
+        parts = path.parts
+        if "media" in parts:
+            idx = len(parts) - 1 - parts[::-1].index("media")
+            tail = parts[idx + 1:]
+            if tail:
+                candidate = self.media_dir.joinpath(*tail)
+                if candidate.is_file():
+                    return candidate
+        return path
+
 
 @dataclass
 class MediaConfig:

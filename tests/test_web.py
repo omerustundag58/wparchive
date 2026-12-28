@@ -174,3 +174,28 @@ def test_search_and_view_message_kind_filters(client, store):
     assert r.status_code == 200 and "Sesli mesaj" in r.text and "foto" not in r.text
     chat = client.get("/chat/1", params={"msg_kind": "media"}).json()
     assert [m["msg_id"] for m in chat["messages"]] == ["w-image"]
+
+
+def test_media_legacy_root_path_is_resolved(client, store, cfg):
+    sha = "ab" * 32
+    path = cfg.storage.media_dir / "ab" / f"{sha}.webp"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_bytes(b"legacy-media")
+    store.upsert_media({
+        "sha256": sha,
+        "path": f"/mnt/wparsiv/media/ab/{sha}.webp",
+        "mime": "image/webp",
+        "orig_size": 12,
+        "stored_size": 12,
+        "compressed": 0,
+    })
+
+    r = client.get(f"/media/{sha}")
+    assert r.status_code == 200
+    assert r.content == b"legacy-media"
+
+    from wparchive.service import ArchiveService
+
+    media = ArchiveService(store, cfg).get_media(sha)
+    assert media["exists"] is True
+    assert media["path"] == str(path)

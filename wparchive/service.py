@@ -118,7 +118,9 @@ class ArchiveService:
             rec = self.store.get_media(sha)
             if rec is not None:
                 media = dict(rec)
-                media["exists"] = Path(media["path"]).is_file()
+                resolved = self.cfg.storage.resolve_media_path(media["path"])
+                media["path"] = str(resolved)
+                media["exists"] = resolved.is_file()
                 data["media"] = media
         return data
 
@@ -127,7 +129,9 @@ class ArchiveService:
         if rec is None:
             raise LookupError(f"media {sha256!r} not found")
         data = dict(rec)
-        data["exists"] = Path(data["path"]).is_file()
+        resolved = self.cfg.storage.resolve_media_path(data["path"])
+        data["path"] = str(resolved)
+        data["exists"] = resolved.is_file()
         return data
 
     def list_senders(self, limit: int = 300) -> dict:
