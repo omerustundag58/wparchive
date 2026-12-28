@@ -43,6 +43,21 @@ DEFAULTS = {
     "skip_history_media": True,
     "history_media_max_age_days": 14,
     "disk_warn_pct": 90,
+    "semantic_enabled": True,
+    "semantic_model": "qwen3-embedding-0.6b",
+    "semantic_model_path": "~/.local/share/wparchive/models/Qwen3-Embedding-0.6B-Q8_0.gguf",
+    "semantic_llama_server": "llama-server",
+    "semantic_url": "",
+    "semantic_host": "127.0.0.1",
+    "semantic_port": 8084,
+    "semantic_pooling": "last",
+    "semantic_dimensions": 512,
+    "semantic_max_chars": 1200,
+    "semantic_batch_size": 32,
+    "semantic_threads": 8,
+    "semantic_timeout": 120.0,
+    "semantic_min_score": 0.65,
+    "semantic_query_instruction": "Given a search query, retrieve relevant WhatsApp messages that answer the query",
 }
 
 
@@ -102,6 +117,14 @@ class StorageConfig:
     @property
     def tmp_dir(self) -> Path:
         return self.root / "tmp"
+
+    @property
+    def semantic_dir(self) -> Path:
+        return self.root / "semantic"
+
+    @property
+    def semantic_db_path(self) -> Path:
+        return self.semantic_dir / "embeddings.sqlite"
 
     def resolve_media_path(self, stored_path: str | Path) -> Path:
         """Resolve a media path stored in the DB.
@@ -174,6 +197,30 @@ class McpConfig:
 
 
 @dataclass
+class SemanticConfig:
+    enabled: bool = True
+    model: str = "qwen3-embedding-0.6b"
+    model_path: str = "~/.local/share/wparchive/models/Qwen3-Embedding-0.6B-Q8_0.gguf"
+    llama_server: str = "llama-server"
+    # Optional external embedding server (llama-server /v1/embeddings); when
+    # empty, wparchive lazily starts a private llama-server on host:port.
+    url: str = ""
+    host: str = "127.0.0.1"
+    port: int = 8084
+    pooling: str = "last"
+    dimensions: int = 512
+    max_chars: int = 1200
+    batch_size: int = 32
+    threads: int = 8
+    timeout: float = 120.0
+    min_score: float = 0.65
+    query_instruction: str = (
+        "Given a search query, retrieve relevant WhatsApp messages "
+        "that answer the query"
+    )
+
+
+@dataclass
 class ChatsConfig:
     include: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=list)
@@ -188,6 +235,7 @@ class Config:
     session_db_name: str = "wparchive_neonize.db"
     disk_warn_pct: int = 90
     mcp: McpConfig = field(default_factory=McpConfig)
+    semantic: SemanticConfig = field(default_factory=SemanticConfig)
 
     @property
     def session_db_path(self) -> Path:
@@ -270,12 +318,42 @@ def load_config(path: str | Path | None = None) -> Config:
         host=str(_nested(data, "mcp", "host", DEFAULTS["mcp_host"])),
         port=int(_nested(data, "mcp", "port", DEFAULTS["mcp_port"])),
     )
+    semantic = SemanticConfig(
+        enabled=bool(_nested(data, "semantic", "enabled", DEFAULTS["semantic_enabled"])),
+        model=str(_nested(data, "semantic", "model", DEFAULTS["semantic_model"])),
+        model_path=str(
+            _nested(data, "semantic", "model_path", DEFAULTS["semantic_model_path"])
+        ),
+        llama_server=str(
+            _nested(data, "semantic", "llama_server", DEFAULTS["semantic_llama_server"])
+        ),
+        url=str(_nested(data, "semantic", "url", DEFAULTS["semantic_url"])),
+        host=str(_nested(data, "semantic", "host", DEFAULTS["semantic_host"])),
+        port=int(_nested(data, "semantic", "port", DEFAULTS["semantic_port"])),
+        pooling=str(_nested(data, "semantic", "pooling", DEFAULTS["semantic_pooling"])),
+        dimensions=int(
+            _nested(data, "semantic", "dimensions", DEFAULTS["semantic_dimensions"])
+        ),
+        max_chars=int(_nested(data, "semantic", "max_chars", DEFAULTS["semantic_max_chars"])),
+        batch_size=int(
+            _nested(data, "semantic", "batch_size", DEFAULTS["semantic_batch_size"])
+        ),
+        threads=int(_nested(data, "semantic", "threads", DEFAULTS["semantic_threads"])),
+        timeout=float(_nested(data, "semantic", "timeout", DEFAULTS["semantic_timeout"])),
+        min_score=float(
+            _nested(data, "semantic", "min_score", DEFAULTS["semantic_min_score"])
+        ),
+        query_instruction=str(_nested(
+            data, "semantic", "query_instruction", DEFAULTS["semantic_query_instruction"]
+        )),
+    )
     return Config(
         storage=storage,
         media=media,
         web=web,
         chats=chats,
         mcp=mcp,
+        semantic=semantic,
         session_db_name=str(_top_level(data, "session_db_name", DEFAULTS["session_db_name"])),
         disk_warn_pct=int(_top_level(data, "disk_warn_pct", DEFAULTS["disk_warn_pct"])),
     )

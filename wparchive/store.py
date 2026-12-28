@@ -886,6 +886,45 @@ class Store:
                 (date_from, date_to),
             ).fetchall()
 
+    # ---------------------------------------------------------- semantic search
+    def embedding_sources(self) -> list[sqlite3.Row]:
+        """Message id + text/caption for embedding/index maintenance."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT id, text, caption FROM messages ORDER BY id"
+            ).fetchall()
+
+    def semantic_candidates(
+        self,
+        chat: str | int | None = None,
+        sender: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        deleted: bool | None = None,
+        kind: str | None = None,
+        msg_kind: str | None = None,
+        has_media: bool | None = None,
+    ) -> list[sqlite3.Row]:
+        """All messages matching the usual filters, without raw_json, for
+        vector ranking. Filter semantics are identical to search()."""
+        sc = self._compile_search_clauses(
+            None, chat, sender, date_from, date_to, deleted, kind, msg_kind, has_media
+        )
+        select = (
+            "SELECT messages.id, messages.chat_id, messages.msg_id, "
+            "messages.sender_jid, messages.sender_name, messages.sent_at, "
+            "messages.received_at, messages.kind, messages.text, messages.caption, "
+            "messages.media_sha256, messages.quoted_msg_id, messages.is_deleted, "
+            "messages.deleted_at, messages.deleted_by, messages.deletion_note, "
+            "chats.jid AS chat_jid, chats.name AS chat_name, chats.kind AS chat_kind, "
+            "media.path AS media_path, media.mime AS media_mime "
+            "FROM messages JOIN chats ON chats.id = messages.chat_id "
+            "LEFT JOIN media ON media.sha256 = messages.media_sha256 "
+            f"WHERE {sc.clause} ORDER BY messages.sent_at DESC, messages.id DESC"
+        )
+        with self._lock:
+            return self._conn.execute(select, sc.params).fetchall()
+
     # ------------------------------------------------------------------ backup
     def optimize_db(self) -> None:
         """Explicit maintenance (only via `python -m wparchive db-optimize`;

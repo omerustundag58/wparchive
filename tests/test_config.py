@@ -55,3 +55,27 @@ def test_legacy_nested_top_level_keys_fallback_and_warn(tmp_path, caplog):
     assert "legacy" not in caplog.text  # never log values
     assert "session_db_name" in caplog.text
     assert "disk_warn_pct" in caplog.text
+
+
+def test_semantic_config_section_and_defaults(tmp_path):
+    conf = tmp_path / "config.toml"
+    conf.write_text(
+        '[storage]\nroot = "/tmp/example"\n'
+        '[semantic]\nmodel = "custom-model"\ndimensions = 256\n'
+        'min_score = 0.5\nport = 9998\nurl = "http://127.0.0.1:9999"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(conf)
+    assert cfg.semantic.model == "custom-model"
+    assert cfg.semantic.dimensions == 256
+    assert cfg.semantic.min_score == 0.5
+    assert cfg.semantic.port == 9998
+    assert cfg.semantic.url == "http://127.0.0.1:9999"
+    # defaults when omitted
+    conf2 = tmp_path / "config2.toml"
+    conf2.write_text('[storage]\nroot = "/tmp/example"\n', encoding="utf-8")
+    cfg2 = load_config(conf2)
+    assert cfg2.semantic.enabled is True
+    assert cfg2.semantic.model == "qwen3-embedding-0.6b"
+    assert cfg2.semantic.dimensions == 512
+    assert cfg2.semantic.min_score == 0.65

@@ -1,8 +1,8 @@
 """Search web UI (FastAPI), bound to 127.0.0.1 by default.
 
 HTML pages
-- GET /                full UI: chat sidebar + search (q, chat, sender, from, to, deleted)
-                       with pagination; no query -> recent messages
+- GET /                full UI: chat sidebar + search (q, chat, sender, from, to, deleted,
+                       mode=semantic) with pagination; no query -> recent messages
 - GET /view/{chat_id}  chat bubble view (WhatsApp-like), ?page=
 
 JSON API
@@ -267,7 +267,7 @@ def _page(title: str, content: str, active_chat: int | None, sidebar: str) -> HT
 
 def _filters_form(q: str, chat: str, sender: str, date_from: str, date_to: str,
                   deleted: str, chats, senders, tab: str = "",
-                  msg_kind: str = "", has_media: str = "") -> str:
+                  msg_kind: str = "", has_media: str = "", mode: str = "") -> str:
     chat_opts = ['<option value="">tüm sohbetler</option>']
     for c in chats:
         sel = " selected" if str(c["id"]) == str(chat) else ""
@@ -287,9 +287,14 @@ def _filters_form(q: str, chat: str, sender: str, date_from: str, date_to: str,
         f'<option value="{k}"{" selected" if (tab or "") == k else ""}>{label}</option>'
         for k, label, _ in _TAB_KINDS
     )
+    mode_sel = "".join(
+        f'<option value="{v}"{" selected" if (mode or "") == v else ""}>{label}</option>'
+        for v, label in (("", "tam metin"), ("semantic", "🧠 anlamsal"))
+    )
     return f"""
 <form class="filters" method="get" action="/">
- <input name="q" placeholder="metin ara..." value="{_esc(q)}" autofocus size="24">
+ <input name="q" placeholder="ara..." value="{_esc(q)}" autofocus size="24">
+ <select name="mode" title="arama yöntemi">{mode_sel}</select>
  <select name="tab" title="sohbet türü">{tab_opts}</select>
  <select name="msg_kind" title="mesaj türü">{_msg_kind_options(msg_kind)}</select>
  <select name="chat">{''.join(chat_opts)}</select>
@@ -300,11 +305,11 @@ def _filters_form(q: str, chat: str, sender: str, date_from: str, date_to: str,
  <select name="deleted">{deleted_sel}</select>
  <button type="submit">Ara</button>
 </form>
-<div class="hint">İpucu: mesaj türü, sohbet türü, gönderen/kişi, tarih, silinme ve arşivde medya dosyası olup olmadığına göre filtreleyin.</div>
+<div class="hint">İpucu: mesaj türü, sohbet türü, gönderen/kişi, tarih, silinme ve arşivde medya dosyası olup olmadığına göre filtreleyin. 🧠 anlamsal modda kelime eşleşmesi değil anlam aranır.</div>
 """
 
 
-def _result_item(row) -> str:
+def _result_item(row, score: float | None = None) -> str:
     sender = _sender_label(row)
     when = _fmt_when(row["sent_at"])
     chat = row["chat_name"] or row["chat_jid"]
@@ -324,7 +329,9 @@ def _result_item(row) -> str:
         f'<div class="meta"><span class="sender">{_esc(sender)}</span>'
         f'<a class="chatlnk" href="/view/{row["chat_id"]}">{_esc(chat)}</a>'
         f'<span>{_esc(when)}</span>'
-        f'<span class="badge kind">{_esc(row["kind"])}</span>{deleted_tag}</div>'
+        f'<span class="badge kind">{_esc(row["kind"])}</span>{deleted_tag}'
+        + (f'<span class="badge kind">benzerlik {score:.2f}</span>' if score is not None else "")
+        + f'</div>'
         f'<div class="body">{_esc(body)}</div>{cap_html}{media_html}</div>'
     )
 
@@ -351,6 +358,7 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         tab: str = Query("", pattern="^(group|dm|channel|status|other)?$"),
         msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
         has_media: str = Query("", pattern="^(yes|no)?$"),
+        mode: str = Query("", pattern="^(semantic)?$"),
         page: int = Query(1, ge=1),
     ):
         deleted_flag = {"1": True, "0": False, "": None}[deleted]
@@ -359,9 +367,39 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         chats = store.list_chats()
         chats_tab = store.list_chats(kind=tab or None)
         senders = store.list_senders()
-        has_filter = any([q, chat, sender, from_, to, deleted, tab, msg_kind, has_media])
+        has_filter = any([q, chat, sender, from_, to, deleted, tab, msg_kind,
+                          has_media, mode])
 
-        if has_filter:
+        if has_filter and mode == "semantic":
+            from .semantic import SemanticUnavailable
+            from .service import ArchiveService
+
+            service = ArchiveService(store, cfg)
+            try:
+                data = service.semantic_search(
+                    q=q or "", chat=chat or None, sender=sender or None,
+                    date_from=f, date_to=t, deleted=deleted_flag,
+                    kind=tab or None, msg_kind=msg_kind or None,
+                    has_media=has_media_flag, page=page, page_size=PAGE_SIZE,
+                )
+                total = data["total"]
+                pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+                pager = _pager({"q": q, "chat": chat, "sender": sender, "from": from_,
+                                "to": to, "deleted": deleted, "tab": tab,
+                                "msg_kind": msg_kind, "has_media": has_media,
+                                "mode": mode}, page, pages)
+                items = "".join(
+                    _result_item(r, r.get("score")) for r in data["results"]
+                ) or '<div class="empty">Anlamsal olarak eşleşen mesaj yok.</div>'
+                body = (f'<div class="count">🧠 {total} anlamsal sonuç · '
+                        f'sayfa {page}/{pages} · {_esc(data["model"])}</div>'
+                        + items + pager)
+            except (SemanticUnavailable, ValueError) as exc:
+                body = (f'<div class="empty">Anlamsal arama kullanılamıyor: '
+                        f'{_esc(str(exc))}</div>')
+            finally:
+                service.close()
+        elif has_filter:
             rows = store.search(q=q or None, chat=chat or None, sender=sender or None,
                                 date_from=f, date_to=t, deleted=deleted_flag,
                                 kind=tab or None, msg_kind=msg_kind or None,
@@ -388,7 +426,7 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         content = (
             '<div class="top"><h2>🔎 Arama</h2>'
             + _filters_form(q, chat, sender, from_, to, deleted, chats_tab, senders, tab,
-                            msg_kind, has_media)
+                            msg_kind, has_media, mode)
             + '</div><div class="content">' + body + '</div>'
         )
         active_chat = int(chat) if str(chat).isdigit() else None
@@ -475,12 +513,35 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         kind: str = Query("", pattern="^(group|dm|channel|other|status)?$"),
         msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
         has_media: int = Query(-1, ge=-1, le=1),
+        mode: str = Query("", pattern="^(semantic)?$"),
+        min_score: float | None = Query(None),
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
     ):
         deleted_flag = None if deleted < 0 else bool(deleted)
         has_media_flag = None if has_media < 0 else bool(has_media)
         f, t = _date_range_from_to(from_ or None, to or None)
+        if mode == "semantic":
+            from .semantic import SemanticUnavailable
+            from .service import ArchiveService
+
+            service = ArchiveService(store, cfg)
+            try:
+                data = service.semantic_search(
+                    q=q or "", chat=chat or None, sender=sender or None,
+                    date_from=f, date_to=t, deleted=deleted_flag,
+                    kind=kind or None, msg_kind=msg_kind or None,
+                    has_media=has_media_flag, page=page, page_size=page_size,
+                    min_score=min_score,
+                )
+            except (SemanticUnavailable, ValueError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+            finally:
+                service.close()
+            data["results"] = [
+                _row_json(r, cfg.storage.root) for r in data["results"]
+            ]
+            return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
         rows = store.search(
             q=q or None, chat=chat or None, sender=sender or None,
             date_from=f, date_to=t, deleted=deleted_flag,

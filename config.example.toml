@@ -42,6 +42,26 @@ port = 8081
 host = "127.0.0.1"
 port = 8082
 
+[semantic]
+# Local meaning-based search using a llama.cpp embedding model.
+# The index lives in <root>/semantic/embeddings.sqlite (rebuildable, not in backups).
+enabled = true
+model = "qwen3-embedding-0.6b"          # name stored in the index signature
+model_path = "~/.local/share/wparchive/models/Qwen3-Embedding-0.6B-Q8_0.gguf"
+llama_server = "/path/to/llama.cpp/build/bin/llama-server"
+# If url is set, use an already-running OpenAI-compatible /v1/embeddings server
+# (llama-server) instead of starting one automatically on host:port.
+url = ""
+host = "127.0.0.1"
+port = 8084
+pooling = "last"
+dimensions = 512                        # Matryoshka truncation (Qwen3 supports 32-1024)
+max_chars = 1200                        # embedded text truncation
+batch_size = 32
+threads = 8
+timeout = 120.0
+min_score = 0.65                        # default cosine threshold for semantic search
+
 [chats]
 # Empty include = archive ALL chats. Examples:
 #   include = ["120363012345678901@g.us", "15551234567@s.whatsapp.net"]

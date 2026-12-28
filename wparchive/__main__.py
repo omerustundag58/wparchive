@@ -260,29 +260,88 @@ def _message_line(row: dict) -> str:
     if len(body) > 200:
         body = body[:197] + "..."
     flag = " [SILINDI]" if row.get("is_deleted") else ""
-    return f"{when} [{row.get('kind')}] {chat} / {sender}{flag}: {body}"
+    score = ""
+    if row.get("score") is not None:
+        score = f" ({float(row['score']):.3f})"
+    return f"{when} [{row.get('kind')}] {chat} / {sender}{flag}{score}: {body}"
 
 
 def cmd_search(cfg: Config, args) -> int:
+    from .semantic import SemanticUnavailable
     from .service import ArchiveService
 
     store = _open_store(cfg)
+    service = ArchiveService(store, cfg)
     try:
         deleted = None if args.deleted == "any" else bool(int(args.deleted))
-        data = ArchiveService(store, cfg).search(
-            q=args.q, chat=args.chat, sender=args.sender,
-            date_from=args.date_from, date_to=args.date_to,
-            deleted=deleted, kind=args.kind, msg_kind=args.msg_kind,
-            has_media=_has_media_flag(args.with_media),
-            page=args.page, page_size=args.page_size,
-        )
+        try:
+            if getattr(args, "semantic", False):
+                data = service.semantic_search(
+                    q=args.q or "", chat=args.chat, sender=args.sender,
+                    date_from=args.date_from, date_to=args.date_to,
+                    deleted=deleted, kind=args.kind, msg_kind=args.msg_kind,
+                    has_media=_has_media_flag(args.with_media),
+                    page=args.page, page_size=args.page_size,
+                    min_score=getattr(args, "min_score", None),
+                )
+            else:
+                data = service.search(
+                    q=args.q, chat=args.chat, sender=args.sender,
+                    date_from=args.date_from, date_to=args.date_to,
+                    deleted=deleted, kind=args.kind, msg_kind=args.msg_kind,
+                    has_media=_has_media_flag(args.with_media),
+                    page=args.page, page_size=args.page_size,
+                )
+        except (SemanticUnavailable, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
         if args.json:
             _print_json(data)
         else:
+            extra = f" · anlamsal ({data['model']})" if data.get("mode") == "semantic" else ""
             print(f"{data['total']} result(s), page {data['page']} "
-                  f"({data['count']} shown)")
+                  f"({data['count']} shown){extra}")
             for row in data["results"]:
                 print(_message_line(row))
+        return 0
+    finally:
+        service.close()
+        store.close()
+
+
+def cmd_semantic_index(cfg: Config, args) -> int:
+    from .semantic import SemanticUnavailable, build_index
+
+    ensure_dirs(cfg)
+    store = _open_store(cfg)
+    try:
+        last = [0]
+
+        def progress(done: int, total: int) -> None:
+            if args.quiet:
+                return
+            if done == total or done - last[0] >= 500:
+                logging.getLogger("wparchive").info(
+                    "semantic index: %d/%d embedded", done, total
+                )
+                last[0] = done
+
+        try:
+            stats = build_index(
+                store, cfg, rebuild=args.rebuild,
+                batch_size=args.batch_size, progress=progress,
+            )
+        except (SemanticUnavailable, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(stats)
+        elif not args.quiet:
+            print(
+                f"semantic index: {stats['embedded']} embedded, "
+                f"{stats['existing']} unchanged, {stats['stale_removed']} removed, "
+                f"{stats['indexed']} total ({stats['model']}, {stats['dimensions']}d)"
+            )
         return 0
     finally:
         store.close()
@@ -355,6 +414,14 @@ def cmd_stats(cfg: Config, args) -> int:
             )
             print(f"database: {data['database_bytes']} bytes")
             print(f"disk used: {data['disk_used_percent']}%")
+            sem = data.get("semantic") or {}
+            if sem.get("built"):
+                print(
+                    f"semantic index: {sem.get('indexed_messages', 0)} message(s) "
+                    f"({sem.get('model')}, {sem.get('dimensions')}d)"
+                )
+            else:
+                print("semantic index: not built")
         return 0
     finally:
         store.close()
@@ -434,6 +501,10 @@ def main(argv: list[str] | None = None) -> int:
                           default=None, help="message kind filter (media=image+video+sticker)")
     p_search.add_argument("--with-media", dest="with_media", choices=["any", "yes", "no"],
                           default="any", help="filter by whether media file is archived")
+    p_search.add_argument("--semantic", action="store_true",
+                          help="semantic (embedding) search instead of FTS5")
+    p_search.add_argument("--min-score", type=float, default=None,
+                          help="minimum cosine similarity for --semantic")
     p_search.add_argument("--page", type=int, default=1, help="page number (default 1)")
     p_search.add_argument("--page-size", type=int, default=50, help="results per page (max 200)")
     p_search.add_argument("--json", action="store_true", help="output JSON")
@@ -455,6 +526,14 @@ def main(argv: list[str] | None = None) -> int:
 
     p_stats = sub.add_parser("stats", help="show archive statistics (read-only)")
     p_stats.add_argument("--json", action="store_true", help="output JSON")
+
+    p_sem = sub.add_parser(
+        "semantic-index", help="build/update the local semantic embedding index"
+    )
+    p_sem.add_argument("--rebuild", action="store_true", help="drop and rebuild the whole index")
+    p_sem.add_argument("--batch-size", type=int, default=None, help="embedding batch size")
+    p_sem.add_argument("--json", action="store_true", help="output JSON")
+    p_sem.add_argument("--quiet", action="store_true", help="suppress progress/output (for timers)")
 
     p_mcp = sub.add_parser("mcp", help="run the read-only MCP server (default: stdio)")
     p_mcp.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio",
@@ -489,6 +568,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_messages(cfg, args)
     if args.cmd == "stats":
         return cmd_stats(cfg, args)
+    if args.cmd == "semantic-index":
+        return cmd_semantic_index(cfg, args)
     if args.cmd == "mcp":
         return cmd_mcp(cfg, args)
     return 2

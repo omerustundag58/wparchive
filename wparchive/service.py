@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .config import Config
+from .semantic import EmbeddingEngine, SemanticUnavailable, index_status, semantic_rank
 from .store import Store, disk_usage_pct
 
 MAX_PAGE_SIZE = 200
@@ -31,9 +32,23 @@ def _row(row) -> dict:
 
 
 class ArchiveService:
-    def __init__(self, store: Store, cfg: Config):
+    def __init__(self, store: Store, cfg: Config, engine=None):
         self.store = store
         self.cfg = cfg
+        self._engine = engine
+
+    def _get_engine(self):
+        if self._engine is None:
+            self._engine = EmbeddingEngine(self.cfg.semantic)
+        return self._engine
+
+    def close(self) -> None:
+        if self._engine is not None:
+            try:
+                self._engine.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._engine = None
 
     def search(
         self,
@@ -70,6 +85,63 @@ class ArchiveService:
             "total": total,
             "results": [_row(r) for r in rows],
         }
+
+    def semantic_search(
+        self,
+        q: str,
+        chat: str | int | None = None,
+        sender: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        deleted: bool | None = None,
+        kind: str | None = None,
+        msg_kind: str | None = None,
+        has_media: bool | None = None,
+        page: int = 1,
+        page_size: int = 50,
+        min_score: float | None = None,
+    ) -> dict:
+        """Semantic (embedding) search with the same filters as search().
+
+        Read-only: reads the main DB + the separate semantic index and only
+        sends the query text to the local embedding server. Requires an index
+        built with ``wparchive semantic-index``.
+        """
+        if not str(q or "").strip():
+            raise ValueError("semantic search query must not be empty")
+        page = max(1, int(page))
+        page_size = max(1, min(MAX_PAGE_SIZE, int(page_size)))
+        date_from, date_to = _date_range(date_from, date_to)
+        scored, info = semantic_rank(
+            self.store, self.cfg, q, chat=chat, sender=sender or None,
+            date_from=date_from, date_to=date_to, deleted=deleted,
+            kind=kind or None, msg_kind=msg_kind or None, has_media=has_media,
+            min_score=min_score, engine=self._get_engine(),
+        )
+        total = len(scored)
+        offset = (page - 1) * page_size
+        window = scored[offset:offset + page_size]
+        results = []
+        for row, score in window:
+            item = _row(row)
+            item["score"] = round(float(score), 4)
+            results.append(item)
+        return {
+            "query": q.strip(),
+            "mode": "semantic",
+            "model": info["model"],
+            "dimensions": info["dimensions"],
+            "indexed_messages": info["indexed_messages"],
+            "indexed_at": info.get("indexed_at"),
+            "page": page,
+            "page_size": page_size,
+            "count": len(results),
+            "total": total,
+            "results": results,
+        }
+
+    def semantic_status(self) -> dict:
+        return index_status(self.cfg)
 
     def recent(self, limit: int = 60, kind: str | None = None,
                msg_kind: str | None = None, has_media: bool | None = None) -> dict:
@@ -214,4 +286,5 @@ class ArchiveService:
                 self.cfg.storage.db_path.stat().st_size
                 if self.cfg.storage.db_path.exists() else 0
             ),
+            "semantic": index_status(self.cfg),
         }

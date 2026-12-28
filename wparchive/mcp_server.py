@@ -15,6 +15,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from .config import Config
+from .semantic import SemanticUnavailable
 from .service import ArchiveService
 from .store import Store
 
@@ -73,6 +74,24 @@ class SearchResponse(BaseModel):
 class RecentResponse(BaseModel):
     count: int
     results: list[MessageOut]
+
+
+class SemanticMessageOut(MessageOut):
+    score: float
+
+
+class SemanticSearchResponse(BaseModel):
+    query: str
+    mode: str = "semantic"
+    model: str
+    dimensions: int
+    indexed_messages: int
+    indexed_at: str | None = None
+    page: int
+    page_size: int
+    count: int
+    total: int
+    results: list[SemanticMessageOut]
 
 
 class ChatOut(BaseModel):
@@ -155,6 +174,7 @@ class StatsResponse(BaseModel):
     media: MediaStats
     disk_used_percent: float
     database_bytes: int
+    semantic: dict[str, Any] | None = None
 
 
 def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
@@ -163,11 +183,11 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         "wparchive",
         instructions=(
             "Local, read-only archive of a personal WhatsApp account. Use the "
-            "wparchive_* tools to search messages (including deleted-message "
-            "originals), browse chats, fetch a message together with its "
-            "surrounding conversation context, fetch media metadata and "
-            "inspect archive statistics. All tools are read-only; no message "
-            "can be sent."
+            "wparchive_* tools to search messages full-text (FTS5) or "
+            "semantically (local embeddings, for meaning/synonyms), browse "
+            "chats, fetch a message together with its surrounding conversation "
+            "context, fetch media metadata and inspect archive statistics. "
+            "All tools are read-only; no message can be sent."
         ),
         version="1.0.0",
         log_level="WARNING",
@@ -202,6 +222,43 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
             deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
             page=page, page_size=page_size,
         ))
+
+    @mcp.tool(
+        name="wparchive_semantic_search",
+        annotations=READ_ONLY,
+        description=(
+            "Semantic (meaning-based) search over archived WhatsApp messages using "
+            "local multilingual embeddings. Finds messages with similar meaning even "
+            "when they do not contain the exact query words (synonyms, paraphrases, "
+            "Turkish/English cross-lingual queries). Supports the same filters as "
+            "wparchive_search_messages; results include a cosine similarity score "
+            "(higher is better). Requires the semantic index built by "
+            "'wparchive semantic-index'."
+        ),
+    )
+    def wparchive_semantic_search(
+        q: Annotated[str, Field(min_length=1, description="Natural-language query (meaning/intent, not just keywords).")],
+        chat: Annotated[str | int | None, Field(description="Chat id (int) or full jid string.")] = None,
+        sender: Annotated[str | None, Field(description="Sender jid or sender name substring.")] = None,
+        date_from: Annotated[str | None, Field(description="Start date: YYYY-MM-DD or ISO timestamp.")] = None,
+        date_to: Annotated[str | None, Field(description="End date: YYYY-MM-DD or ISO timestamp.")] = None,
+        deleted: Annotated[bool | None, Field(description="true only deleted originals, false only non-deleted, omit for all.")] = None,
+        kind: DirKind = None,
+        msg_kind: Annotated[MessageKind | None, Field(description="Message kind filter.")] = None,
+        has_media: Annotated[bool | None, Field(description="true only messages with an archived media record, false only without, omit for all.")] = None,
+        min_score: Annotated[float | None, Field(description="Minimum cosine similarity score (omit for config default).")] = None,
+        page: Annotated[int, Field(ge=1, description="1-based page number.")] = 1,
+        page_size: Annotated[int, Field(ge=1, le=200, description="Results per page (max 200).")] = 50,
+    ) -> SemanticSearchResponse:
+        """Search archived messages by meaning using local embeddings."""
+        try:
+            return SemanticSearchResponse(**service.semantic_search(
+                q=q, chat=chat, sender=sender, date_from=date_from, date_to=date_to,
+                deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
+                page=page, page_size=page_size, min_score=min_score,
+            ))
+        except (SemanticUnavailable, LookupError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
 
     @mcp.tool(
         name="wparchive_recent_messages",

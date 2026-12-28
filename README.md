@@ -25,10 +25,11 @@ salt-okunur sorgu katmanını (`ArchiveService`) kullanır.
 │   ├── backup.py      katmanlı yedek saklama + gzip
 │   ├── service.py     salt-okunur sorgu katmanı (CLI + MCP + web)
 │   ├── doctor.py      salt-okunur sağlık/durum kontrolleri (doctor)
+│   ├── semantic.py    yerel embedding istemcisi + anlamsal arama/indeks
 │   ├── mcp_server.py  MCP sunucusu (stdin/stdout veya streamable-http)
 │   ├── export.py      gecelik Markdown dökümleri
 │   ├── web.py         FastAPI arama arayüzü (127.0.0.1:8081)
-│   └── __main__.py    CLI: run|web|export|backup|init|search|chats|messages|stats|doctor|mcp|...
+│   └── __main__.py    CLI: run|web|export|backup|init|search|semantic-index|chats|messages|stats|doctor|mcp|...
 └── tests/             birim + sahte-olay + CLI/MCP testleri
 
 /home/omer/wparsiv/                   # arşiv kökü (700; config ile değişir)
@@ -36,6 +37,7 @@ salt-okunur sorgu katmanını (`ArchiveService`) kullanır.
 ├── media/<sha[0:2]>/<sha>.<ext>      # sıkıştırılmış medya (tek kopya)
 ├── export/<grup-slug>/<YYYY-MM-DD>.md
 ├── backup/wparchive-*.sqlite(.gz)    # saatlik anlık görüntüler, katmanlı saklama
+├── semantic/embeddings.sqlite        # anlamsal vektör indeksi (yeniden üretilebilir; yedek dışı)
 └── session/                          # neonize oturumu + qr.png (700)
 ```
 
@@ -86,12 +88,13 @@ $W db-optimize            # FTS5 optimize + WAL checkpoint
 $W search "kedi" [--chat ID|JID] [--sender ...] [--from YYYY-MM-DD]
                     [--to YYYY-MM-DD] [--deleted any|0|1] [--kind ...]
                     [--type text|audio|document|media|image|video|sticker|...]
-                    [--with-media any|yes|no]
+                    [--with-media any|yes|no] [--semantic] [--min-score F]
                     [--page N] [--page-size N] [--json]
+$W semantic-index [--rebuild] [--batch-size N] [--json] [--quiet]
 $W chats [--kind group|dm|channel|status|other] [--json]
 $W messages CHAT_ID [--type ...] [--with-media any|yes|no]
                     [--page N] [--page-size N] [--json]
-$W stats [--json]         # özet istatistikler (--json ile JSON)
+$W stats [--json]         # özet istatistikler + anlamsal indeks durumu
 $W doctor [--json]        # salt-okunur sağlık kontrolü (exit 0 sağlıklı, 1 kritik)
 $W mcp [--transport stdio|streamable-http] [--host H] [--port P]
 ```
@@ -105,10 +108,72 @@ medya dosyası arşivde olan/olmayan mesajları seçer. `--kind` sohbet türün�
 (`group` gruplar, `dm` kişiler, `channel`, `status`, `other`) filtreler;
 gönderen/kişi için `--sender`, belirli sohbet için `--chat` kullanılır.
 Web arayüzünde aynı filtreler (sohbet türü, mesaj türü, sohbet, gönderen,
-medya dosyası, tarih, silinme) formda ve sohbet görünümünde bulunur.
+medya dosyası, tarih, silinme) formda ve sohbet görünümünde bulunur; arama
+modu seçicisinde **🧠 anlamsal** seçeneği de vardır.
 `messages` sayfa 1'de sohbetin en yeni sayfasını kronolojik sırada döner. Tüm okuma komutları
 `raw_json` ve medya dosya yollarını dışarıda bırakır; medya yolu yalnızca
 `stats`/`get_media` meta verisinde yerel olarak görünür.
+
+### Anlamsal arama (semantic search)
+
+`wparchive search "..." --semantic` kelime eşleşmesi yerine **anlam** arar:
+eşanlamlılar, farklı ifadeler ve Türkçe/İngilizce çapraz sorgular FTS5'in
+kaçırdığı mesajları bulabilir. Aynı filtreler (`--chat`, `--sender`,
+`--from/--to`, `--deleted`, `--kind`, `--type`, `--with-media`) ve sayfalama
+geçerlidir; her sonuçta `score` (kosinüs benzerliği, yüksek=daha iyi) bulunur.
+`--min-score` verilmezse config'teki `[semantic] min_score` (varsayılan 0.65)
+kullanılır.
+
+Yerel embedding modeli **Qwen3-Embedding-0.6B** (GGUF, q8_0, çok dilli),
+llama.cpp `llama-server` üzerinden çalışır; bulut/API anahtarı gerekmez.
+`[semantic] url` boşsa wparchive ilk aramada `127.0.0.1:8084` üzerinde özel
+bir `llama-server` başlatır ve süreç çıkışında durdurur. Harici çalışan bir
+llama-server kullanmak için `url` ayarlanır.
+
+Model dosyası (bir kez):
+
+```bash
+mkdir -p ~/.local/share/wparchive/models
+curl -L --fail -o ~/.local/share/wparchive/models/Qwen3-Embedding-0.6B-Q8_0.gguf \
+  https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf
+```
+
+Config:
+
+```toml
+[semantic]
+enabled = true
+model = "qwen3-embedding-0.6b"
+model_path = "~/.local/share/wparchive/models/Qwen3-Embedding-0.6B-Q8_0.gguf"
+llama_server = "/path/to/llama.cpp/build/bin/llama-server"
+url = ""                 # doluysa harici /v1/embeddings sunucusu kullanılır
+host = "127.0.0.1"
+port = 8084
+pooling = "last"
+dimensions = 512         # Matryoshka kırpma (Qwen3: 32-1024)
+max_chars = 1200
+batch_size = 32
+threads = 8
+min_score = 0.65
+```
+
+İndeks (bir kez tam, sonra artımlı):
+
+```bash
+W="wparchive -c /home/omer/wparchive/wparchive/config.toml"
+$W semantic-index            # yalnızca yeni/değişen mesajları gömer
+$W semantic-index --rebuild  # model/boyut değişince baştan kur
+$W semantic-index --json
+```
+
+Vektörler `semantic/embeddings.sqlite` dosyasında (ana DB'den ayrı,
+yeniden üretilebilir, yedeklere dahil değil) tutulur; yalnızca metni veya
+altyazısı olan mesajlar gömülür, silinen orijinaller de aranabilir. Model,
+boyut veya `max_chars` değişince `--rebuild` gerekir. Yeni canlı mesajların
+indekse girmesi için `wparchive-semantic.timer` 15 dakikada bir artımlı
+`semantic-index --quiet` çalıştırır; değişiklik yoksa embedding sunucusu
+başlatılmaz. Sunucu yerel `llama-server` olduğundan `--threads` CPU
+kullanımını, istenirse llama.cpp Vulkan derlemesi GPU'yu kullanır.
 
 ### Sağlık kontrolü (`doctor`)
 
@@ -135,6 +200,7 @@ SELECT/okuma sorguları yapar.
 Araçlar:
 
 - `wparchive_search_messages` — FTS5 arama; sohbet türü, mesaj türü (`text/audio/document/media/...`), medya dosyası, gönderen, tarih, silinme filtreleri + sayfalama
+- `wparchive_semantic_search` — yerel embedding ile anlamsal arama (aynı filtreler + `min_score` + `score`); `semantic-index` gerektirir
 - `wparchive_recent_messages` — en yeni mesajlar (sohbet/mesaj türü ve medya filtresiyle)
 - `wparchive_list_chats` — sohbetler + id/jid/kind/mesaj sayısı
 - `wparchive_get_chat_messages` — bir sohbetin mesaj sayfası (mesaj türü/medya filtresiyle)
@@ -195,8 +261,10 @@ katmanındaki gibi çalışırken otomatik yeniden başlamaz; systemd altında
 Kod WhatsApp'a **asla** yazmaz: mesaj gönderilmez, grup değiştirilmez, profil
 güncellenmez. Kullanılan tek "giden" işlem canlı medya **indirme** (okuma)
 isteğidir. `service.py`, `mcp_server.py`, `web.py`, `doctor.py` ve CLI okuma komutları
-yalnızca SELECT/sorgu yapar; veritabanına yazan tek kod arşivleyicinin olay
-işleyicileri ve bakım komutlarıdır (`init`, `backup`, `db-optimize`,
+(SQLite tarafında) yalnızca SELECT/sorgu yapar; anlamsal arama ana DB'ye ve
+indeks DB'sine yazmaz, yalnızca yerel embedding sunucusuna sorgu metnini
+gönderir. Veritabanına/dosyaya yazan tek kod arşivleyicinin olay işleyicileri
+ve bakım komutlarıdır (`init`, `backup`, `db-optimize`, `semantic-index`,
 `export` dosya yazar).
 
 ## Veri modeli (özet)
@@ -296,9 +364,11 @@ kullanır. Zamanlayıcılar:
 - `wparchive-export.timer` — her gün **02:30** dün+bugün Markdown dışa aktarımı
 - `wparchive-optimize.timer` — her gün **03:30** `wparchive db-optimize`
   (FTS5 optimize + WAL checkpoint)
+- `wparchive-semantic.timer` — **15 dakikada bir** artımlı anlamsal indeks
+  güncellemesi (`wparchive semantic-index --quiet`)
 
 Web arayüzü: <http://127.0.0.1:8081> — uç noktalar:
-`GET /search?q=&chat=&sender=&from=&to=&deleted=0|1`,
+`GET /search?q=&chat=&sender=&from=&to=&deleted=0|1&mode=semantic&min_score=`,
 `GET /chat/{id}?page=`, `GET /media/{sha256}` (yol yalnızca DB'den gelir;
 sha hex64 doğrulanır → path traversal imkânsız), `GET /chats`, `GET /health`.
 Arayüz auth'suz ve yalnızca `127.0.0.1`'e bağlıdır.
@@ -326,7 +396,8 @@ eski `[chats]`/`[storage]` altındaki yerleşim uyarı loguyla desteklenir.
 `wparchive/config.toml` (ve örnek `config.example.toml`) bölümleri:
 `[storage]` (kök, yedek saklama), `[media]` (sıkıştırma, indirme limitleri,
 history politikası), `[web]` (host/port 8081), `[mcp]` (host/port 8082),
-`[chats]` (include/exclude). Kök ortam değişkeni `WPARSIV_ROOT` ile geçersiz
+`[semantic]` (model, llama-server, vektör boyutu, eşik), `[chats]`
+(include/exclude). Kök ortam değişkeni `WPARSIV_ROOT` ile geçersiz
 kılınabilir. Pacing değerleri çalışan süreçte ancak servis yeniden başlatılınca
 etkinleşir.
 
@@ -336,7 +407,7 @@ etkinleşir.
 cd /home/omer/wparchive && .venv/bin/python -m pytest tests/ -q
 ```
 
-133 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
+143 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
 (bulunan/bulunamayan/mezar taşı kurtarma), toplu transaction/rollback, geçiş
 migration'ı, foto WebP+EXIF-GPS, video 720p (gerçek ffmpeg), ses Opus,
 sticker/belge olduğu gibi, sıkıştırma işe yaramazsa orijinali saklama,
@@ -344,8 +415,11 @@ indirme limiti/pacing/zaman aşımı/kurtarma, history medya ön eleme ve
 batch/revoke sıralaması, yedek katmanlı saklama + gzip, config geriye uyumluluk,
 export Markdown + `[SİLİNDİ]` + `--all`, web uç noktaları + path-traversal,
 CLI JSON/insan çıktısı, çoklu filtreler (mesaj türü/medya/sohbet/gönderen),
-MCP araçları/işaretleri/salt-okunurluk + bağlam aracı ve `doctor` kontrolleri
-(sağlıklı arşiv, eksik medya, eski yedek, bozuk/okunamayan DB, kapatılmış arşivde yan dosya oluşturmama, salt-okunurluk).
+MCP araçları/işaretleri/salt-okunurluk + bağlam aracı, anlamsal indeks
+(artımlı/rebuild/eski kayıt temizleme, sahte embedding motoru ile sıralama +
+tüm filtreler + sayfalama, indeks yoksa/uyumsuzsa hata), CLI/MCP/web anlamsal
+arama ve `doctor` kontrolleri (sağlıklı arşiv, eksik medya, eski yedek,
+bozuk/okunamayan DB, kapatılmış arşivde yan dosya oluşturmama, salt-okunurluk).
 
 ## Bilinen sınırlar
 
@@ -356,5 +430,10 @@ MCP araçları/işaretleri/salt-okunurluk + bağlam aracı ve `doctor` kontrolle
   `message_edit` yazılır).
 - Medya indirme yalnızca tek işte sıralanır (FFI güvenliği), sıkıştırma paralel.
 - MCP HTTP taşımasında auth yoktur; yalnızca localhost'ta kullanılmalıdır.
+- Anlamsal arama harici `llama-server` + GGUF model gerektirir (varsayılan
+  Qwen3-Embedding-0.6B q8_0 ~610 MB); indeks dosyası `semantic/embeddings.sqlite`
+  ana yedeğe dahil değildir ve `semantic-index` ile yeniden üretilebilir.
+  Yalnızca metni/altyazısı olan mesajlar gömülür; görsel/ses içeriği ayrıca
+  çıkarılmaz.
 - Durum (status) mesajları `status@broadcast` olarak `kind='status'` ile
   arşivlenir.
