@@ -15,6 +15,7 @@ EXPECTED_TOOLS = {
     "wparchive_list_chats",
     "wparchive_get_chat_messages",
     "wparchive_get_message",
+    "wparchive_get_conversation_context",
     "wparchive_get_media",
     "wparchive_list_senders",
     "wparchive_stats",
@@ -45,6 +46,26 @@ def _seed(store):
     return sha
 
 
+def _seed_thread(store):
+    """Six text messages in one chat; c3a and c3b share one sent_at, so the
+    internal id is the tie-breaker (insertion order makes c3a < c3b)."""
+    stamps = {
+        "c1": "2026-12-14T10:00:00+00:00",
+        "c2": "2026-12-14T10:05:00+00:00",
+        "c3a": "2026-12-14T10:10:00+00:00",
+        "c3b": "2026-12-14T10:10:00+00:00",
+        "c4": "2026-12-14T10:15:00+00:00",
+        "c5": "2026-12-14T10:20:00+00:00",
+    }
+    for msg_id, sent_at in stamps.items():
+        store.store_message(nz.normalize_message({
+            "msg_id": msg_id, "chat_jid": "1203699001@g.us", "chat_name": "Thread",
+            "sender_jid": "15551234567@s.whatsapp.net", "sender_name": "Ali",
+            "sent_at": sent_at, "kind": "text", "text": f"body {msg_id}",
+        }))
+    return stamps
+
+
 def _call_tool(server, name, arguments=None):
     return asyncio.run(server.call_tool(name, arguments or {}))
 
@@ -60,12 +81,18 @@ def test_mcp_lists_only_readonly_tools(cfg, store):
     server = create_mcp_server(store, cfg)
     tools = asyncio.run(server.list_tools())
     assert {t.name for t in tools} == EXPECTED_TOOLS
+    assert len(tools) == 9
     for t in tools:
         assert t.annotations is not None
         assert t.annotations.read_only_hint is True
         assert t.annotations.destructive_hint is False
         assert t.annotations.open_world_hint is False
         assert t.description and t.description.strip()
+    ctx = {t.name: t for t in tools}["wparchive_get_conversation_context"]
+    assert "context" in ctx.description.lower()
+    schema = ctx.input_schema
+    assert set(schema["properties"]) == {"chat_id", "msg_id", "before", "after"}
+    assert set(schema["required"]) == {"chat_id", "msg_id"}
 
 
 def test_mcp_search_and_filters(cfg, store):
@@ -130,6 +157,110 @@ def test_mcp_chats_messages_senders_stats_media(cfg, store):
     assert stats["media"]["orig_bytes"] == 100
 
 
+def test_mcp_conversation_context_order_and_target(cfg, store):
+    _seed_thread(store)
+    server = create_mcp_server(store, cfg)
+
+    data = _payload(_call_tool(
+        server, "wparchive_get_conversation_context",
+        {"chat_id": 1, "msg_id": "c3a", "before": 2, "after": 2}))
+    assert set(data) == {"chat", "chat_id", "msg_id", "before", "after", "count", "messages"}
+    assert data["chat_id"] == 1 and data["msg_id"] == "c3a"
+    assert data["before"] == 2 and data["after"] == 2
+    assert data["count"] == 5
+    assert data["chat"]["name"] == "Thread" and data["chat"]["id"] == 1
+    assert [m["msg_id"] for m in data["messages"]] == ["c1", "c2", "c3a", "c3b", "c4"]
+    # strict chronological order: (sent_at, id) tuples non-decreasing
+    keys = [(m["sent_at"], m["id"]) for m in data["messages"]]
+    assert keys == sorted(keys)
+    # same sent_at tie-break by id: c3a (older id) before c3b
+    assert keys[2][0] == keys[3][0] and keys[2][1] < keys[3][1]
+    # target marked exactly once, in the middle
+    assert [m["is_target"] for m in data["messages"]] == [
+        False, False, True, False, False]
+    # JSON-friendly rows: no raw_json, chat metadata present per message
+    assert all("raw_json" not in m for m in data["messages"])
+    assert all(m["chat_jid"] == "1203699001@g.us" for m in data["messages"])
+    assert data["messages"][2]["text"] == "body c3a"
+
+    # defaults: before=10/after=10 covers the whole small chat
+    data = _payload(_call_tool(
+        server, "wparchive_get_conversation_context",
+        {"chat_id": 1, "msg_id": "c3b"}))
+    assert data["before"] == 10 and data["after"] == 10
+    assert [m["msg_id"] for m in data["messages"]] == [
+        "c1", "c2", "c3a", "c3b", "c4", "c5"]
+    assert data["messages"][3]["is_target"] is True
+
+
+def test_mcp_conversation_context_target_has_media_mime_shape(cfg, store):
+    _seed_thread(store)
+    sha = "b" * 64
+    store.store_message(nz.normalize_message({
+        "msg_id": "c3img", "chat_jid": "1203699001@g.us", "chat_name": "Thread",
+        "sender_jid": "15551234567@s.whatsapp.net", "sender_name": "Ali",
+        "sent_at": "2026-12-14T10:12:00+00:00", "kind": "image",
+        "caption": "resim",
+    }))
+    store.upsert_media({
+        "sha256": sha, "path": "/tmp/not-there.webp", "mime": "image/webp",
+        "orig_size": 100, "stored_size": 70, "compressed": 1,
+    })
+    store.set_media_sha256(1, "c3img", sha)
+    server = create_mcp_server(store, cfg)
+
+    data = _payload(_call_tool(
+        server, "wparchive_get_conversation_context",
+        {"chat_id": 1, "msg_id": "c3img", "before": 1, "after": 1}))
+
+    assert all("media_mime" in m for m in data["messages"])
+    target = next(m for m in data["messages"] if m["is_target"])
+    assert target["msg_id"] == "c3img"
+    assert target["media_sha256"] == sha and target["media_mime"] == "image/webp"
+
+
+def test_mcp_conversation_context_limits_and_clamping(cfg, store):
+    _seed_thread(store)
+    server = create_mcp_server(store, cfg)
+
+    # zero window: target only, no duplicate target row
+    data = _payload(_call_tool(
+        server, "wparchive_get_conversation_context",
+        {"chat_id": 1, "msg_id": "c3a", "before": 0, "after": 0}))
+    assert data["before"] == 0 and data["after"] == 0
+    assert [m["msg_id"] for m in data["messages"]] == ["c3a"]
+    assert data["count"] == 1
+
+    # upper boundary 50 accepted, effective values reported
+    data = _payload(_call_tool(
+        server, "wparchive_get_conversation_context",
+        {"chat_id": 1, "msg_id": "c1", "before": 50, "after": 50}))
+    assert data["before"] == 50 and data["after"] == 50
+    assert [m["msg_id"] for m in data["messages"]] == [
+        "c1", "c2", "c3a", "c3b", "c4", "c5"]
+
+    # over/negative values clamp into 0..50 and are reported as effective
+    data = _payload(_call_tool(
+        server, "wparchive_get_conversation_context",
+        {"chat_id": 1, "msg_id": "c3a", "before": 100, "after": -5}))
+    assert data["before"] == 50 and data["after"] == 0
+    assert [m["msg_id"] for m in data["messages"]] == ["c1", "c2", "c3a"]
+    assert data["count"] == 3
+
+
+def test_mcp_conversation_context_errors(cfg, store):
+    _seed_thread(store)
+    server = create_mcp_server(store, cfg)
+
+    with pytest.raises(ToolError, match=r"chat 999 not found.*wparchive_list_chats"):
+        _call_tool(server, "wparchive_get_conversation_context",
+                   {"chat_id": 999, "msg_id": "c1"})
+
+    with pytest.raises(ToolError, match=r"'missing' not found in chat 1"):
+        _call_tool(server, "wparchive_get_conversation_context",
+                   {"chat_id": 1, "msg_id": "missing"})
+
+
 def test_mcp_tool_errors_are_actionable(cfg, store):
     _seed(store)
     server = create_mcp_server(store, cfg)
@@ -153,6 +284,8 @@ def test_mcp_does_not_write_database(cfg, store):
         ("wparchive_search_messages", {"q": "kedi"}),
         ("wparchive_list_chats", {}),
         ("wparchive_get_chat_messages", {"chat_id": 1}),
+        ("wparchive_get_message", {"chat_id": 1, "msg_id": "m1"}),
+        ("wparchive_get_conversation_context", {"chat_id": 1, "msg_id": "m1"}),
         ("wparchive_recent_messages", {}),
         ("wparchive_list_senders", {}),
         ("wparchive_stats", {}),

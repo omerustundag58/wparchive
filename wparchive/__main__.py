@@ -360,6 +360,18 @@ def cmd_stats(cfg: Config, args) -> int:
         store.close()
 
 
+def cmd_doctor(cfg: Config, args) -> int:
+    """Strictly read-only health check on a temp DB snapshot; creates no files."""
+    from .doctor import render_text, run_doctor
+
+    report = run_doctor(cfg)
+    if args.json:
+        _print_json(report)
+    else:
+        print(render_text(report))
+    return 0 if report["healthy"] else 1
+
+
 def cmd_mcp(cfg: Config, args) -> int:
     from .mcp_server import run_mcp
 
@@ -402,6 +414,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("backup", help="snapshot the SQLite database to backup/")
     sub.add_parser("sync-names", help="backfill contact/chat/sender names from the WhatsApp session store")
     sub.add_parser("db-optimize", help="one-off maintenance: merge FTS index b-trees, checkpoint WAL")
+
+    p_doctor = sub.add_parser(
+        "doctor", help="run read-only health checks (never writes to the archive)"
+    )
+    p_doctor.add_argument("--json", action="store_true", help="output JSON")
 
     p_search = sub.add_parser("search", help="search archived messages (read-only)")
     p_search.add_argument("q", nargs="?", default=None, help="search words")
@@ -462,6 +479,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_sync_names(cfg)
     if args.cmd == "db-optimize":
         return cmd_db_optimize(cfg)
+    if args.cmd == "doctor":
+        return cmd_doctor(cfg, args)
     if args.cmd == "search":
         return cmd_search(cfg, args)
     if args.cmd == "chats":

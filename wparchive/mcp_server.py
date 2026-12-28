@@ -100,6 +100,20 @@ class ChatMessagesResponse(BaseModel):
     messages: list[MessageOut]
 
 
+class ContextMessageOut(MessageOut):
+    is_target: bool = False
+
+
+class ConversationContextResponse(BaseModel):
+    chat: ChatOut
+    chat_id: int
+    msg_id: str
+    before: int
+    after: int
+    count: int
+    messages: list[ContextMessageOut]
+
+
 class MediaOut(BaseModel):
     model_config = {"extra": "allow"}
 
@@ -150,8 +164,10 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         instructions=(
             "Local, read-only archive of a personal WhatsApp account. Use the "
             "wparchive_* tools to search messages (including deleted-message "
-            "originals), browse chats, fetch media metadata and inspect archive "
-            "statistics. All tools are read-only; no message can be sent."
+            "originals), browse chats, fetch a message together with its "
+            "surrounding conversation context, fetch media metadata and "
+            "inspect archive statistics. All tools are read-only; no message "
+            "can be sent."
         ),
         version="1.0.0",
         log_level="WARNING",
@@ -255,6 +271,31 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         """Fetch a single message with its media metadata."""
         try:
             return MessageOut(**service.get_message(chat_id, msg_id))
+        except LookupError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        name="wparchive_get_conversation_context",
+        annotations=READ_ONLY,
+        description=(
+            "Get one message plus the messages immediately before and after "
+            "it: a chronological context window around a single message. "
+            "Returns chat metadata, the effective before/after counts and the "
+            "window messages, with the target message marked is_target=true. "
+            "before/after are clamped to 0-50."
+        ),
+    )
+    def wparchive_get_conversation_context(
+        chat_id: Annotated[int, Field(description="Numeric chat id from wparchive_list_chats.")],
+        msg_id: Annotated[str, Field(description="WhatsApp message id (msg_id column) of the target message.")],
+        before: Annotated[int, Field(description="How many messages before the target to include (clamped to 0-50).")] = 10,
+        after: Annotated[int, Field(description="How many messages after the target to include (clamped to 0-50).")] = 10,
+    ) -> ConversationContextResponse:
+        """Fetch a message with its surrounding conversation context."""
+        try:
+            return ConversationContextResponse(**service.get_conversation_context(
+                chat_id=chat_id, msg_id=msg_id, before=before, after=after,
+            ))
         except LookupError as exc:
             raise ToolError(str(exc)) from exc
 

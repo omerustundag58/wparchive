@@ -840,6 +840,38 @@ class Store:
             rows.reverse()  # page reads newest->oldest; display wants ascending
             return rows
 
+    def context_messages(
+        self, chat_id: int, sent_at: str, row_id: int, before: int, after: int,
+    ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
+        """Messages immediately around one message, ordered chronologically.
+
+        Position is the (sent_at, id) tuple, so same-timestamp messages keep
+        a stable order. Returns (before_rows, after_rows): up to *before*
+        rows preceding the target and up to *after* rows following it, both
+        ascending; the target row itself is never included.
+        """
+        select = (
+            "SELECT messages.*, chats.jid AS chat_jid, chats.name AS chat_name, "
+            "chats.kind AS chat_kind, media.path AS media_path, media.mime AS media_mime "
+            "FROM messages JOIN chats ON chats.id = messages.chat_id "
+            "LEFT JOIN media ON media.sha256 = messages.media_sha256"
+        )
+        with self._lock:
+            before_rows = self._conn.execute(
+                f"{select} WHERE messages.chat_id = ? AND "
+                "(messages.sent_at < ? OR (messages.sent_at = ? AND messages.id < ?)) "
+                "ORDER BY messages.sent_at DESC, messages.id DESC LIMIT ?",
+                (chat_id, sent_at, sent_at, row_id, before),
+            ).fetchall()
+            before_rows.reverse()  # nearest-to-target last -> ascending
+            after_rows = self._conn.execute(
+                f"{select} WHERE messages.chat_id = ? AND "
+                "(messages.sent_at > ? OR (messages.sent_at = ? AND messages.id > ?)) "
+                "ORDER BY messages.sent_at ASC, messages.id ASC LIMIT ?",
+                (chat_id, sent_at, sent_at, row_id, after),
+            ).fetchall()
+            return before_rows, after_rows
+
     def messages_between(self, date_from: str, date_to: str) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(

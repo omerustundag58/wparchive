@@ -24,10 +24,11 @@ salt-okunur sorgu katmanını (`ArchiveService`) kullanır.
 │   ├── revoke.py      "herkes için silme" işleyicisi
 │   ├── backup.py      katmanlı yedek saklama + gzip
 │   ├── service.py     salt-okunur sorgu katmanı (CLI + MCP + web)
+│   ├── doctor.py      salt-okunur sağlık/durum kontrolleri (doctor)
 │   ├── mcp_server.py  MCP sunucusu (stdin/stdout veya streamable-http)
 │   ├── export.py      gecelik Markdown dökümleri
 │   ├── web.py         FastAPI arama arayüzü (127.0.0.1:8081)
-│   └── __main__.py    CLI: run|web|export|backup|init|search|chats|messages|stats|mcp|...
+│   └── __main__.py    CLI: run|web|export|backup|init|search|chats|messages|stats|doctor|mcp|...
 └── tests/             birim + sahte-olay + CLI/MCP testleri
 
 /home/omer/wparsiv/                   # arşiv kökü (700; config ile değişir)
@@ -91,6 +92,7 @@ $W chats [--kind group|dm|channel|status|other] [--json]
 $W messages CHAT_ID [--type ...] [--with-media any|yes|no]
                     [--page N] [--page-size N] [--json]
 $W stats [--json]         # özet istatistikler (--json ile JSON)
+$W doctor [--json]        # salt-okunur sağlık kontrolü (exit 0 sağlıklı, 1 kritik)
 $W mcp [--transport stdio|streamable-http] [--host H] [--port P]
 ```
 
@@ -108,6 +110,21 @@ medya dosyası, tarih, silinme) formda ve sohbet görünümünde bulunur.
 `raw_json` ve medya dosya yollarını dışarıda bırakır; medya yolu yalnızca
 `stats`/`get_media` meta verisinde yerel olarak görünür.
 
+### Sağlık kontrolü (`doctor`)
+
+`wparchive doctor [--json]` arşiv kökünü **tamamen salt-okunur** kontrol eder.
+SQLite kontrolleri arşiv kökü dışındaki geçici bir kopya üzerinde `mode=ro` +
+`PRAGMA query_only=ON` ile çalışır (temiz DB kopyalanır, canlı WAL için SQLite
+backup API kullanılır); şema/migration/WAL/checkpoint yazmaz, arşiv kökünde
+dosya oluşturmaz/değiştirmez/silmez. Kontroller: DB `quick_check` ve
+`foreign_key_check`, tablo sayımları, FTS5 tutarlılığı (`messages_fts_docsize`
+shadow tablosu ile), kayıtlı eksik medya dosyaları (legacy yol çözümlemesiyle),
+sahipsiz medya dosyaları, disk/DB boyutu, en yeni yedek yaşı ve yedek sayısı,
+oturum DB'si. Kritik sorun varsa çıkış kodu `1`, sağlıklıysa `0` döner; uyarılar
+çıkış kodunu değiştirmez. Bir kontrol beklenmeyen bir ortam/izin hatasıyla
+çalışamazsa fail-closed davranılarak kritik sayılır (asla sağlıklı raporlanmaz).
+`--json` stdout'a tek JSON belgesi yazar; loglar stderr'e gider.
+
 ## MCP desteği
 
 `wparchive mcp` Python MCP SDK v2 (`mcp.server.mcpserver.MCPServer`) ile
@@ -122,6 +139,7 @@ Araçlar:
 - `wparchive_list_chats` — sohbetler + id/jid/kind/mesaj sayısı
 - `wparchive_get_chat_messages` — bir sohbetin mesaj sayfası (mesaj türü/medya filtresiyle)
 - `wparchive_get_message` — tek mesaj + medya meta verisi
+- `wparchive_get_conversation_context` — bir mesajı öncesi/sonrasıyla kronolojik bağlam penceresi (hedef `is_target=true`, `before/after` 0–50 aralığına kırpılır)
 - `wparchive_get_media` — sha256 ile medya kaydı (dosya var mı bilgisi)
 - `wparchive_list_senders` — gönderenler + mesaj sayıları
 - `wparchive_stats` — mesaj/sohbet/silinen/medya/disk istatistikleri
@@ -176,7 +194,7 @@ katmanındaki gibi çalışırken otomatik yeniden başlamaz; systemd altında
 
 Kod WhatsApp'a **asla** yazmaz: mesaj gönderilmez, grup değiştirilmez, profil
 güncellenmez. Kullanılan tek "giden" işlem canlı medya **indirme** (okuma)
-isteğidir. `service.py`, `mcp_server.py`, `web.py` ve CLI okuma komutları
+isteğidir. `service.py`, `mcp_server.py`, `web.py`, `doctor.py` ve CLI okuma komutları
 yalnızca SELECT/sorgu yapar; veritabanına yazan tek kod arşivleyicinin olay
 işleyicileri ve bakım komutlarıdır (`init`, `backup`, `db-optimize`,
 `export` dosya yazar).
@@ -318,14 +336,16 @@ etkinleşir.
 cd /home/omer/wparchive && .venv/bin/python -m pytest tests/ -q
 ```
 
-107 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
+133 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
 (bulunan/bulunamayan/mezar taşı kurtarma), toplu transaction/rollback, geçiş
 migration'ı, foto WebP+EXIF-GPS, video 720p (gerçek ffmpeg), ses Opus,
 sticker/belge olduğu gibi, sıkıştırma işe yaramazsa orijinali saklama,
 indirme limiti/pacing/zaman aşımı/kurtarma, history medya ön eleme ve
 batch/revoke sıralaması, yedek katmanlı saklama + gzip, config geriye uyumluluk,
 export Markdown + `[SİLİNDİ]` + `--all`, web uç noktaları + path-traversal,
-CLI JSON/insan çıktısı, çoklu filtreler (mesaj türü/medya/sohbet/gönderen) ve MCP araçları/işaretleri/salt-okunurluk.
+CLI JSON/insan çıktısı, çoklu filtreler (mesaj türü/medya/sohbet/gönderen),
+MCP araçları/işaretleri/salt-okunurluk + bağlam aracı ve `doctor` kontrolleri
+(sağlıklı arşiv, eksik medya, eski yedek, bozuk/okunamayan DB, kapatılmış arşivde yan dosya oluşturmama, salt-okunurluk).
 
 ## Bilinen sınırlar
 

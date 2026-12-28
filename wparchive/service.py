@@ -12,6 +12,7 @@ from .config import Config
 from .store import Store, disk_usage_pct
 
 MAX_PAGE_SIZE = 200
+MAX_CONTEXT_WINDOW = 50
 
 
 def _date_range(date_from: str | None, date_to: str | None) -> tuple[str | None, str | None]:
@@ -123,6 +124,65 @@ class ArchiveService:
                 media["exists"] = resolved.is_file()
                 data["media"] = media
         return data
+
+    def get_conversation_context(
+        self, chat_id: int, msg_id: str, before: int = 10, after: int = 10,
+    ) -> dict:
+        """One message plus the messages immediately around it.
+
+        The window is `before` messages preceding and `after` messages
+        following the target, in strict chronological order (sent_at, then
+        internal id as tie-breaker); ordering compares stored ISO-8601
+        ``sent_at`` strings, which the normalizer writes in a single UTC
+        ``+00:00`` format. before/after are clamped to 0..50 and the
+        effective values are reported in the response. Read-only.
+        """
+        chat = self.store.get_chat(chat_id)
+        if chat is None:
+            raise LookupError(
+                f"chat {chat_id} not found; use wparchive_list_chats to find valid chat ids"
+            )
+        target = self.store.get_message_row(chat_id, msg_id)
+        if target is None:
+            raise LookupError(
+                f"message {msg_id!r} not found in chat {chat_id}; "
+                "use wparchive_search_messages or wparchive_get_chat_messages"
+            )
+        before = max(0, min(MAX_CONTEXT_WINDOW, int(before)))
+        after = max(0, min(MAX_CONTEXT_WINDOW, int(after)))
+        before_rows, after_rows = self.store.context_messages(
+            chat_id, target["sent_at"], target["id"], before, after,
+        )
+
+        def _ctx_row(row, is_target: bool) -> dict:
+            data = _row(row)
+            if "chat_jid" not in data:  # target row lacks the chats join
+                data["chat_jid"] = chat["jid"]
+                data["chat_name"] = chat["name"]
+                data["chat_kind"] = chat["kind"]
+            if "media_mime" not in data:  # target row lacks the media join
+                data["media_mime"] = None
+                if data.get("media_sha256"):
+                    rec = self.store.get_media(data["media_sha256"])
+                    if rec is not None:
+                        data["media_mime"] = rec["mime"]
+            data["is_target"] = is_target
+            return data
+
+        messages = (
+            [_ctx_row(r, False) for r in before_rows]
+            + [_ctx_row(target, True)]
+            + [_ctx_row(r, False) for r in after_rows]
+        )
+        return {
+            "chat": dict(chat),
+            "chat_id": chat_id,
+            "msg_id": msg_id,
+            "before": before,
+            "after": after,
+            "count": len(messages),
+            "messages": messages,
+        }
 
     def get_media(self, sha256: str) -> dict:
         rec = self.store.get_media(sha256)
