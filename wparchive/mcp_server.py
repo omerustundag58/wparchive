@@ -14,6 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
+from .auth import TokenAuthMiddleware, validate_api_binding
 from .config import Config
 from .semantic import SemanticUnavailable
 from .service import ArchiveService
@@ -409,11 +410,17 @@ def run_mcp(cfg: Config, store: Store, transport: str = "stdio",
     server = create_mcp_server(store, cfg)
     try:
         if transport == "streamable-http":
-            server.run(
-                transport="streamable-http",
-                host=host or cfg.mcp.host,
-                port=port or cfg.mcp.port,
-            )
+            bind_host = host or cfg.mcp.host
+            bind_port = port or cfg.mcp.port
+            validate_api_binding(bind_host, cfg.api.token, "MCP HTTP")
+            app = server.streamable_http_app(host=bind_host)
+            if cfg.api.token:
+                app = TokenAuthMiddleware(
+                    app, cfg.api.token, allow_cookie=False, allow_query_cookie=False
+                )
+            import uvicorn
+
+            uvicorn.run(app, host=bind_host, port=bind_port, log_level="warning")
         else:
             server.run(transport="stdio")
     finally:

@@ -29,6 +29,7 @@ from urllib.parse import urlencode
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from .auth import TokenAuthMiddleware, validate_api_binding
 from .config import Config
 from .normalize import mask_jid
 from .semantic import SemanticUnavailable
@@ -359,6 +360,10 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
 
     app = FastAPI(title="wparchive", docs_url=None, redoc_url=None, lifespan=lifespan)
     app.state.archive_service = service
+    if cfg.api.token:
+        app.add_middleware(
+            TokenAuthMiddleware, token=cfg.api.token, allow_query_cookie=True
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def ui(
@@ -615,6 +620,7 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
 def run_web(cfg: Config, store: Store) -> None:
     import uvicorn
 
+    validate_api_binding(cfg.web.host, cfg.api.token, "web UI")
     app = create_app(store, cfg)
     log.info("web ui starting on http://%s:%s", cfg.web.host, cfg.web.port)
     uvicorn.run(app, host=cfg.web.host, port=cfg.web.port, log_level="warning")

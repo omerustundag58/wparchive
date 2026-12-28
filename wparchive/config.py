@@ -31,6 +31,7 @@ DEFAULTS = {
     "port": 8080,
     "mcp_host": "127.0.0.1",
     "mcp_port": 8082,
+    "api_token": "",
     "include": [],
     "exclude": [],
     "media_workers": 2,
@@ -197,6 +198,13 @@ class McpConfig:
 
 
 @dataclass
+class ApiConfig:
+    # Shared bearer token for LAN-facing web/MCP HTTP endpoints. Empty means
+    # no auth, which is only allowed when binding to loopback.
+    token: str = ""
+
+
+@dataclass
 class SemanticConfig:
     enabled: bool = True
     model: str = "qwen3-embedding-0.6b"
@@ -235,6 +243,7 @@ class Config:
     session_db_name: str = "wparchive_neonize.db"
     disk_warn_pct: int = 90
     mcp: McpConfig = field(default_factory=McpConfig)
+    api: ApiConfig = field(default_factory=ApiConfig)
     semantic: SemanticConfig = field(default_factory=SemanticConfig)
 
     @property
@@ -318,6 +327,10 @@ def load_config(path: str | Path | None = None) -> Config:
         host=str(_nested(data, "mcp", "host", DEFAULTS["mcp_host"])),
         port=int(_nested(data, "mcp", "port", DEFAULTS["mcp_port"])),
     )
+    env_token = os.environ.get("WPARCHIVE_API_TOKEN", "").strip()
+    api = ApiConfig(
+        token=env_token or str(_nested(data, "api", "token", DEFAULTS["api_token"])).strip()
+    )
     semantic = SemanticConfig(
         enabled=bool(_nested(data, "semantic", "enabled", DEFAULTS["semantic_enabled"])),
         model=str(_nested(data, "semantic", "model", DEFAULTS["semantic_model"])),
@@ -353,6 +366,7 @@ def load_config(path: str | Path | None = None) -> Config:
         web=web,
         chats=chats,
         mcp=mcp,
+        api=api,
         semantic=semantic,
         session_db_name=str(_top_level(data, "session_db_name", DEFAULTS["session_db_name"])),
         disk_warn_pct=int(_top_level(data, "disk_warn_pct", DEFAULTS["disk_warn_pct"])),

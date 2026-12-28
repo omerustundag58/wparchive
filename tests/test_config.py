@@ -84,3 +84,23 @@ def test_semantic_config_section_and_defaults(tmp_path):
 def test_ensure_dirs_creates_semantic_dir(cfg):
     assert cfg.storage.semantic_dir.is_dir()
     assert (cfg.storage.semantic_dir.stat().st_mode & 0o777) == 0o700
+
+
+def test_api_token_config_and_env_override(tmp_path, monkeypatch):
+    conf = tmp_path / "config.toml"
+    conf.write_text(
+        '[storage]\nroot = "/tmp/example"\n'
+        '[api]\ntoken = "from-file"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("WPARCHIVE_API_TOKEN", raising=False)
+    assert load_config(conf).api.token == "from-file"
+
+    # env wins over the file value and strips surrounding whitespace
+    monkeypatch.setenv("WPARCHIVE_API_TOKEN", "  from-env  ")
+    assert load_config(conf).api.token == "from-env"
+
+    conf2 = tmp_path / "config2.toml"
+    conf2.write_text('[storage]\nroot = "/tmp/example"\n', encoding="utf-8")
+    monkeypatch.delenv("WPARCHIVE_API_TOKEN", raising=False)
+    assert load_config(conf2).api.token == ""

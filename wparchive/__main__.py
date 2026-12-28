@@ -100,6 +100,9 @@ def cmd_web(cfg: Config, action: str = "run") -> int:
     store = _open_store(cfg)
     try:
         run_web(cfg, store)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     finally:
         store.close()
     return 0
@@ -448,6 +451,9 @@ def cmd_mcp(cfg: Config, args) -> int:
         run_mcp(cfg, store, transport=args.transport,
                 host=args.host, port=args.port)
         return 0
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 0
     finally:

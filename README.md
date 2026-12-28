@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite FTS5">
   <img src="https://img.shields.io/badge/MCP-read--only-6E56CF" alt="MCP read-only">
   <img src="https://img.shields.io/badge/anlamsal%20arama-yerel%20Qwen3-0EA5E9" alt="Yerel anlamsal arama">
-  <img src="https://img.shields.io/badge/testler-154%20ge%C3%A7ti-brightgreen" alt="154 test geçti">
+  <img src="https://img.shields.io/badge/testler-164%20ge%C3%A7ti-brightgreen" alt="164 test geçti">
   <img src="https://img.shields.io/badge/durum-aktif%20geli%C5%9Ftirme-blue" alt="Aktif geliştirme">
 </p>
 
@@ -47,6 +47,7 @@ salt-okunur sorgu katmanını (`ArchiveService`) kullanır.
 │   ├── service.py     salt-okunur sorgu katmanı (CLI + MCP + web)
 │   ├── doctor.py      salt-okunur sağlık/durum kontrolleri (doctor)
 │   ├── semantic.py    yerel embedding istemcisi + anlamsal arama/indeks
+│   ├── auth.py        LAN API bearer-token doğrulaması (web + MCP HTTP)
 │   ├── mcp_server.py  MCP sunucusu (stdin/stdout veya streamable-http)
 │   ├── export.py      gecelik Markdown dökümleri
 │   ├── web.py         FastAPI arama arayüzü (127.0.0.1:8081)
@@ -285,10 +286,31 @@ HTTP taşıması (varsayılan `127.0.0.1:8082`, `[mcp]` bölümünden okunur):
 wparchive -c /path/config.toml mcp --transport streamable-http
 ```
 
-HTTP uç noktasında kimlik doğrulama yoktur; yalnızca yerel arayüze
-(`127.0.0.1`) bağlayın, dışa açmayın. MCP sunucusu da `wparchive service`
-katmanındaki gibi çalışırken otomatik yeniden başlamaz; systemd altında
-çalıştırmak isterseniz ayrı bir servis birimi ekleyebilirsiniz.
+HTTP uç noktası varsayılan olarak `127.0.0.1`'e bağlıdır. LAN'a açmak için
+`[mcp] host = "0.0.0.0"` (veya sunucu IP'si) yapılmalı ve **`[api] token`**
+(veya `WPARCHIVE_API_TOKEN`) tanımlanmalıdır; token yoksa loopback dışına
+bağlanma reddedilir. İstemciler `Authorization: Bearer <token>` /
+`X-API-Token: <token>` başlığı gönderir (Basic auth da kabul edilir). Örnek
+uzak MCP istemcisi girdisi:
+
+```json
+{
+  "mcpServers": {
+    "wparchive": {
+      "url": "http://192.168.1.115:8082/mcp",
+      "headers": {"Authorization": "Bearer <token>"}
+    }
+  }
+}
+```
+
+Token yalnızca güvenilir LAN'da ve tercihen firewall ile kaynak IP kısıtlaması
+yapılarak kullanılmalı; portu internete açmayın (HTTPS yoktur). Web arayüzü de
+aynı token'ı kullanır: tarayıcıda bir kez `http://MACBOOK:8081/?token=<token>`
+açmak `HttpOnly; SameSite=Strict` çerez oluşturur ve token'ı URL'den temizler;
+API istemcileri `Authorization: Bearer <token>` kullanır. MCP sunucusu
+`wparchive service` katmanındaki gibi çalışırken otomatik yeniden başlamaz;
+systemd altında çalıştırmak isterseniz ayrı bir servis birimi ekleyebilirsiniz.
 
 ## Salt-okunur garantisi
 
@@ -405,7 +427,9 @@ Web arayüzü: <http://127.0.0.1:8081> — uç noktalar:
 `GET /search?q=&chat=&sender=&from=&to=&deleted=0|1&mode=semantic&min_score=`,
 `GET /chat/{id}?page=`, `GET /media/{sha256}` (yol yalnızca DB'den gelir;
 sha hex64 doğrulanır → path traversal imkânsız), `GET /chats`, `GET /health`.
-Arayüz auth'suz ve yalnızca `127.0.0.1`'e bağlıdır.
+Arayüz varsayılan olarak auth'suz ve yalnızca `127.0.0.1`'e bağlıdır; LAN'a
+açıldığında `[api] token` zorunludur (Bearer/Basic başlığı veya `?token=` ile
+kurulan çerez).
 
 ## Yedek + katmanlı saklama
 
@@ -430,6 +454,7 @@ eski `[chats]`/`[storage]` altındaki yerleşim uyarı loguyla desteklenir.
 `wparchive/config.toml` (ve örnek `config.example.toml`) bölümleri:
 `[storage]` (kök, yedek saklama), `[media]` (sıkıştırma, indirme limitleri,
 history politikası), `[web]` (host/port 8081), `[mcp]` (host/port 8082),
+`[api]` (LAN token'ı; `WPARCHIVE_API_TOKEN` ortam değişkeni geçersiz kılar),
 `[semantic]` (model, llama-server, vektör boyutu, eşik), `[chats]`
 (include/exclude). Kök ortam değişkeni `WPARSIV_ROOT` ile geçersiz
 kılınabilir. Pacing değerleri çalışan süreçte ancak servis yeniden başlatılınca
@@ -441,7 +466,7 @@ etkinleşir.
 cd /home/omer/wparchive && .venv/bin/python -m pytest tests/ -q
 ```
 
-154 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
+164 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
 (bulunan/bulunamayan/mezar taşı kurtarma), toplu transaction/rollback, geçiş
 migration'ı, foto WebP+EXIF-GPS, video 720p (gerçek ffmpeg), ses Opus,
 sticker/belge olduğu gibi, sıkıştırma işe yaramazsa orijinali saklama,
