@@ -1,5 +1,26 @@
 # wparchive — Salt-okunur WhatsApp Kişisel Arşivi
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white" alt="Python 3.12+">
+  <img src="https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite FTS5">
+  <img src="https://img.shields.io/badge/MCP-read--only-6E56CF" alt="MCP read-only">
+  <img src="https://img.shields.io/badge/anlamsal%20arama-yerel%20Qwen3-0EA5E9" alt="Yerel anlamsal arama">
+  <img src="https://img.shields.io/badge/testler-154%20ge%C3%A7ti-brightgreen" alt="154 test geçti">
+  <img src="https://img.shields.io/badge/durum-aktif%20geli%C5%9Ftirme-blue" alt="Aktif geliştirme">
+</p>
+
+<p align="center"><b>WhatsApp kişisel arşivi: mesajlar, silinen orijinaller ve medya — yerel, salt-okunur ve aranabilir.</b></p>
+
+> [!NOTE]
+> Bu depo kişisel bir arşiv aracıdır; WhatsApp oturumu, mesaj veritabanı, medya dosyaları, yedekler ve API anahtarları repoya dahil değildir.
+
+- **CLI (birincil arayüz):** arama, filtreleme, dışa aktarma, yedekleme, sağlık kontrolü, anlamsal indeks
+- **MCP sunucusu:** 10 salt-okunur araç (FTS5 + anlamsal arama + bağlam penceresi)
+- **Anlamsal arama:** yerel Qwen3-Embedding + ayrı, yeniden üretilebilir vektör indeksi
+- **Web arayüzü:** isteğe bağlı FastAPI arayüzü (`127.0.0.1:8081`)
+- **Medya hattı:** SHA-256 tekilleştirme, WebP/video/ses sıkıştırma, EXIF GPS temizleme
+- **Yedekler:** SQLite backup API + katmanlı saklama + gzip
+
 Ana WhatsApp hesabına **bağlı bir cihaz** olarak çalışan, **hiçbir yazma işlemi
 yapmayan** arşiv sistemi: gelen tüm mesajlar anında SQLite'a yazılır,
 "herkes için silinen" mesajların **orijinal içeriği korunur**, medya
