@@ -31,6 +31,8 @@ warning (exit code 0)
   - disk usage of the storage root >= cfg.disk_warn_pct
   - newest backup older than 26 h
   - session database missing
+  - semantic index missing/unreadable, built with a different config/model
+    file, or lagging the archive by more than 50 embeddable messages
 Any unexpected exception inside a check (including environment/permission
 errors, e.g. an unreadable media directory) is treated as critical
 (fail-closed): doctor never reports healthy when a check could not run.
@@ -47,6 +49,7 @@ from pathlib import Path
 
 from .backup import _list_backups  # same stamp parsing as retention
 from .config import Config
+from .semantic import index_status
 from .store import disk_usage_pct
 
 CRITICAL = "critical"
@@ -59,6 +62,9 @@ CORE_TABLES = ("messages", "chats", "media", "events")
 # and >72h means "backups are effectively not happening".
 BACKUP_WARN_HOURS = 26.0
 BACKUP_CRITICAL_HOURS = 72.0
+# Semantic index is refreshed by a 15-minute timer; allow a little lag before
+# flagging it as behind the archive.
+SEMANTIC_LAG_WARN = 50
 
 _SAMPLE_LIMIT = 5
 _TEMP_SUFFIXES = (".part", ".tmp")
@@ -424,6 +430,66 @@ def _check_session(cfg: Config, issues: list[dict]) -> dict:
     return info
 
 
+def _check_semantic(
+    cfg: Config,
+    conn: sqlite3.Connection | None,
+    issues: list[dict],
+) -> dict:
+    """Read-only semantic index status (SQLite index opened mode=ro)."""
+    info = {
+        "enabled": bool(cfg.semantic.enabled),
+        "built": False,
+        "indexed_messages": 0,
+        "eligible_messages": None,
+        "stale_config": False,
+        "indexed_at": None,
+    }
+    if not cfg.semantic.enabled:
+        return info
+    try:
+        status = index_status(cfg)
+    except Exception as exc:  # noqa: BLE001 - optional feature, report not crash
+        issues.append(_issue(
+            "semantic", WARNING,
+            f"semantic index status unreadable: {type(exc).__name__}: {exc}"))
+        return info
+    info.update(status)
+    info["enabled"] = True
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM messages "
+                "WHERE TRIM(COALESCE(text, '')) != '' "
+                "OR TRIM(COALESCE(caption, '')) != ''"
+            ).fetchone()
+            info["eligible_messages"] = int(row[0])
+        except sqlite3.Error as exc:
+            issues.append(_issue(
+                "semantic", WARNING,
+                f"cannot count embeddable messages: {exc}"))
+    if not info.get("built"):
+        issues.append(_issue(
+            "semantic", WARNING,
+            "semantic index is not built or unreadable; "
+            "run: wparchive semantic-index"))
+    elif info.get("stale_config"):
+        issues.append(_issue(
+            "semantic", WARNING,
+            "semantic index was built with different semantic config/model file; "
+            "run: wparchive semantic-index --rebuild"))
+    elif (
+        info["eligible_messages"] is not None
+        and info["eligible_messages"] - int(info.get("indexed_messages") or 0)
+        > SEMANTIC_LAG_WARN
+    ):
+        issues.append(_issue(
+            "semantic", WARNING,
+            f"semantic index lags archive: {info.get('indexed_messages', 0)} indexed "
+            f"vs {info['eligible_messages']} embeddable message(s); "
+            "run: wparchive semantic-index"))
+    return info
+
+
 # -------------------------------------------------------------------- main
 def run_doctor(cfg: Config, now: datetime | None = None) -> dict:
     """Run every check and return the full report (JSON-serializable dict).
@@ -485,6 +551,12 @@ def run_doctor(cfg: Config, now: datetime | None = None) -> dict:
             "session", _check_session,
             {"path": str(cfg.session_db_path), "exists": False, "size_bytes": None},
             cfg, issues)
+        semantic = guarded(
+            "semantic", _check_semantic,
+            {"enabled": bool(cfg.semantic.enabled), "built": False,
+             "indexed_messages": 0, "eligible_messages": None,
+             "stale_config": False, "indexed_at": None},
+            cfg, conn, issues)
     finally:
         if conn is not None:
             try:
@@ -506,6 +578,7 @@ def run_doctor(cfg: Config, now: datetime | None = None) -> dict:
         "disk": disk,
         "backups": backups,
         "session_db": session,
+        "semantic": semantic,
         "issues": issues,
         "critical": critical,
         "warnings": warnings,
@@ -586,6 +659,20 @@ def render_text(report: dict) -> str:
         lines.append(f"session  : ok ({_fmt_bytes(session['size_bytes'])})")
     else:
         lines.append("session  : missing")
+
+    semantic = report.get("semantic") or {}
+    if semantic.get("enabled") is False:
+        lines.append("semantic : disabled")
+    elif semantic.get("built") and semantic.get("stale_config"):
+        lines.append("semantic : STALE CONFIG (rebuild: wparchive semantic-index --rebuild)")
+    elif semantic.get("built"):
+        eligible = semantic.get("eligible_messages")
+        extra = f" / {eligible} embeddable" if eligible is not None else ""
+        lines.append(
+            f"semantic : ok ({semantic.get('indexed_messages', 0)}{extra} indexed, "
+            f"{semantic.get('model')}, {semantic.get('dimensions')}d)")
+    else:
+        lines.append("semantic : not built")
 
     verdict = "HEALTHY" if report["healthy"] else "UNHEALTHY"
     lines.append(f"result   : {verdict} ({report['critical']} critical, "

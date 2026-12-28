@@ -396,17 +396,27 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         """Return archive health and size statistics."""
         return StatsResponse(**service.stats())
 
+    # Kept so run_mcp() can close a lazily started embedding server on exit.
+    try:
+        mcp._wparchive_service = service  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001
+        pass
     return mcp
 
 
 def run_mcp(cfg: Config, store: Store, transport: str = "stdio",
             host: str | None = None, port: int | None = None) -> None:
     server = create_mcp_server(store, cfg)
-    if transport == "streamable-http":
-        server.run(
-            transport="streamable-http",
-            host=host or cfg.mcp.host,
-            port=port or cfg.mcp.port,
-        )
-    else:
-        server.run(transport="stdio")
+    try:
+        if transport == "streamable-http":
+            server.run(
+                transport="streamable-http",
+                host=host or cfg.mcp.host,
+                port=port or cfg.mcp.port,
+            )
+        else:
+            server.run(transport="stdio")
+    finally:
+        svc = getattr(server, "_wparchive_service", None)
+        if svc is not None:
+            svc.close()

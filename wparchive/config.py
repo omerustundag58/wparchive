@@ -369,6 +369,7 @@ def ensure_dirs(cfg: Config) -> None:
         cfg.storage.backup_dir,
         cfg.storage.session_dir,
         cfg.storage.tmp_dir,
+        cfg.storage.semantic_dir,
     ):
         sub.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:  # existing dirs may be wider than intended

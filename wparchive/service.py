@@ -6,6 +6,7 @@ wraps Store queries and turns sqlite rows into JSON-friendly dictionaries.
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 from .config import Config
@@ -36,19 +37,22 @@ class ArchiveService:
         self.store = store
         self.cfg = cfg
         self._engine = engine
+        self._engine_lock = threading.Lock()
 
     def _get_engine(self):
-        if self._engine is None:
-            self._engine = EmbeddingEngine(self.cfg.semantic)
-        return self._engine
+        with self._engine_lock:
+            if self._engine is None:
+                self._engine = EmbeddingEngine(self.cfg.semantic)
+            return self._engine
 
     def close(self) -> None:
-        if self._engine is not None:
-            try:
-                self._engine.close()
-            except Exception:  # noqa: BLE001
-                pass
-            self._engine = None
+        with self._engine_lock:
+            if self._engine is not None:
+                try:
+                    self._engine.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._engine = None
 
     def search(
         self,

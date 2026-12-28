@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "wparchive"
 version = "1.0.0"
 description = "Read-only WhatsApp personal archive: stores messages, deleted-message originals and compressed media"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
   "neonize>=0.12.4",
   "pillow>=11.1",

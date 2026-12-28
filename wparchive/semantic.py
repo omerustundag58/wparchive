@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import array
 import atexit
+import ctypes
 import hashlib
 import json
 import logging
 import math
 import os
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -61,7 +64,53 @@ def text_hash(body: str) -> str:
 
 
 def index_signature(cfg: SemanticConfig) -> str:
-    return f"{cfg.model}:d{int(cfg.dimensions)}:c{int(cfg.max_chars)}"
+    pooling = str(cfg.pooling or "").strip().lower()
+    return (
+        f"{cfg.model}:d{int(cfg.dimensions)}:c{int(cfg.max_chars)}:p{pooling}"
+    )
+
+
+def model_file_identity(cfg: SemanticConfig) -> dict[str, str]:
+    """Cheap identity of the configured GGUF file (path, size, mtime)."""
+    path = Path(cfg.model_path).expanduser()
+    try:
+        st = path.stat()
+        return {
+            "model_path": str(path.resolve()),
+            "model_size": str(int(st.st_size)),
+            "model_mtime_ns": str(int(st.st_mtime_ns)),
+        }
+    except OSError:
+        return {
+            "model_path": str(path.resolve()),
+            "model_size": "",
+            "model_mtime_ns": "",
+        }
+
+
+def _meta_model_matches(meta: dict, cfg: SemanticConfig) -> bool:
+    ident = model_file_identity(cfg)
+    return all(str(meta.get(k) or "") == ident[k] for k in (
+        "model_path", "model_size", "model_mtime_ns",
+    ))
+
+
+_LIBC = None
+if sys.platform.startswith("linux"):
+    try:
+        _LIBC = ctypes.CDLL(None)
+    except OSError:  # pragma: no cover
+        _LIBC = None
+
+
+def _set_parent_death_signal() -> None:
+    """Linux: ask the kernel to SIGTERM the child if the parent dies."""
+    if _LIBC is None:
+        return
+    try:
+        _LIBC.prctl(1, int(signal.SIGTERM), 0, 0, 0)  # PR_SET_PDEATHSIG
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def normalize_vector(values) -> array.array:
@@ -90,8 +139,19 @@ def finalize_vector(values, dimensions: int) -> array.array:
 
 
 def _vector_from_blob(blob: bytes) -> array.array:
+    if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) % 4:
+        raise SemanticUnavailable(
+            "semantic index contains corrupt vector data; "
+            "run: wparchive semantic-index --rebuild"
+        )
     arr = array.array("f")
-    arr.frombytes(blob)
+    try:
+        arr.frombytes(blob)
+    except ValueError as exc:
+        raise SemanticUnavailable(
+            "semantic index contains corrupt vector data; "
+            "run: wparchive semantic-index --rebuild"
+        ) from exc
     if sys.byteorder != "little":
         arr.byteswap()
     return arr
@@ -132,6 +192,7 @@ class _SemanticDB:
                 pass
             self.conn = sqlite3.connect(self.path, timeout=30)
             self.conn.execute("PRAGMA journal_mode=DELETE")
+            self.conn.execute("PRAGMA page_size=8192")
             self.conn.execute("PRAGMA synchronous=NORMAL")
             self.conn.execute("PRAGMA busy_timeout=30000")
             self.conn.executescript(_SEMANTIC_SCHEMA)
@@ -148,12 +209,13 @@ class _SemanticDB:
         try:
             rows = self.conn.execute("SELECT key, value FROM meta").fetchall()
         except sqlite3.Error as exc:
-            if self.conn.in_transaction:
+            if "no such table" in str(exc).lower():
                 raise SemanticUnavailable(
                     "semantic index is not initialized; run: wparchive semantic-index"
                 ) from exc
             raise SemanticUnavailable(
-                "semantic index is not initialized; run: wparchive semantic-index"
+                f"semantic index is temporarily unreadable ({exc}); retry, or run: "
+                "wparchive semantic-index --rebuild"
             ) from exc
         return {row["key"]: row["value"] for row in rows}
 
@@ -215,12 +277,39 @@ class _SemanticDB:
                 params.append(dims)
         return int(self.conn.execute(sql, params).fetchone()["c"])
 
-    def vectors(self, model: str, dims: int) -> dict[int, bytes]:
-        rows = self.conn.execute(
-            "SELECT message_id, vector FROM embeddings WHERE model = ? AND dims = ?",
-            (model, dims),
-        ).fetchall()
-        return {int(r["message_id"]): bytes(r["vector"]) for r in rows}
+    def vectors_for_ids(
+        self, ids: list[int], model: str, dims: int,
+    ) -> dict[int, bytes]:
+        unique = [int(i) for i in dict.fromkeys(ids)]
+        if not unique:
+            return {}
+        out: dict[int, bytes] = {}
+        # Stay well below SQLite's variable limit (999 on older builds).
+        for start in range(0, len(unique), 800):
+            chunk = unique[start:start + 800]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT message_id, vector FROM embeddings "
+                f"WHERE model = ? AND dims = ? AND message_id IN ({placeholders})",
+                [model, dims, *chunk],
+            ).fetchall()
+            for row in rows:
+                out[int(row["message_id"])] = bytes(row["vector"])
+        return out
+
+    def page_size(self) -> int:
+        return int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+
+    def vacuum_with_page_size(self, page_size: int = 8192) -> bool:
+        """Switch page size and compact the file (only for empty/rebuild DB)."""
+        page_size = int(page_size)
+        if self.page_size() == page_size:
+            return False
+        self.conn.commit()
+        self.conn.execute(f"PRAGMA page_size={page_size}")
+        self.conn.execute("VACUUM")
+        self.conn.execute("PRAGMA journal_mode=DELETE")
+        return True
 
 
 def _health_url(base_url: str) -> str:
@@ -238,8 +327,9 @@ class EmbeddingEngine:
             else f"http://{cfg.host}:{int(cfg.port)}"
         )
         self._proc: subprocess.Popen | None = None
+        self._stderr_file = None
         self._lock = threading.Lock()
-        self._closed = False
+        self._atexit_registered = False
 
     def _is_healthy(self) -> bool:
         try:
@@ -250,6 +340,78 @@ class EmbeddingEngine:
                 return isinstance(data, dict) and data.get("status") == "ok"
         except Exception:  # noqa: BLE001
             return False
+
+    def _probe_model_path(self) -> tuple[bool, str]:
+        """Return (ok, model_path_or_error) from llama-server's /props."""
+        try:
+            with urllib.request.urlopen(
+                self.url.rstrip("/") + "/props", timeout=2.0
+            ) as resp:
+                if resp.status != 200:
+                    return False, f"HTTP {resp.status}"
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            return False, f"{type(exc).__name__}: {exc}"
+        if not isinstance(data, dict):
+            return False, "unexpected /props response"
+        path = data.get("model_path") or data.get("model_alias")
+        if not isinstance(path, str) or not path.strip():
+            return False, "/props has no model_path"
+        return True, path
+
+    def _expected_model_path(self) -> Path:
+        return Path(self.cfg.model_path).expanduser().resolve()
+
+    def _ready_state(self) -> tuple[str, str]:
+        """Classify the server: unhealthy / ok / mismatch / unverified."""
+        if not self._is_healthy():
+            return "unhealthy", ""
+        ok, detail = self._probe_model_path()
+        if not ok:
+            return "unverified", detail
+        served = Path(detail).expanduser()
+        try:
+            served = served.resolve()
+        except OSError:
+            pass
+        expected = self._expected_model_path()
+        if served != expected:
+            return "mismatch", str(served)
+        return "ok", str(served)
+
+    def _identity_error(self, state: str, detail: str) -> str:
+        if state == "mismatch":
+            return (
+                f"embedding server at {self.url} is serving a different model "
+                f"({detail}); expected {self._expected_model_path()}"
+            )
+        return (
+            f"could not verify the embedding model at {self.url} via /props "
+            f"({detail}); refusing to use an unknown server"
+        )
+
+    def _stderr_tail(self) -> str:
+        fh = self._stderr_file
+        if fh is None:
+            return ""
+        try:
+            fh.flush()
+            fh.seek(0)
+            data = fh.read()[-800:]
+            if isinstance(data, bytes):
+                return data.decode("utf-8", "replace").strip()
+            return str(data).strip()
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _close_stderr(self) -> None:
+        fh = self._stderr_file
+        self._stderr_file = None
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def _resolve_binary(self) -> str:
         candidate = os.path.expanduser(self.cfg.llama_server)
@@ -268,18 +430,24 @@ class EmbeddingEngine:
         return found
 
     def ensure_server(self) -> None:
-        if self._is_healthy():
+        state, detail = self._ready_state()
+        if state == "ok":
             return
+        if state in ("mismatch", "unverified"):
+            raise SemanticUnavailable(self._identity_error(state, detail))
         if self.cfg.url.strip():
             raise SemanticUnavailable(
                 f"embedding server at {self.cfg.url} is not reachable; "
                 "start it or clear [semantic] url"
             )
         with self._lock:
-            if self._is_healthy():
+            state, detail = self._ready_state()
+            if state == "ok":
                 return
+            if state in ("mismatch", "unverified"):
+                raise SemanticUnavailable(self._identity_error(state, detail))
             binary = self._resolve_binary()
-            model_path = Path(self.cfg.model_path).expanduser()
+            model_path = Path(self.cfg.model_path).expanduser().resolve()
             if not model_path.is_file():
                 raise SemanticUnavailable(
                     f"embedding model not found: {model_path}; set [semantic] model_path "
@@ -297,22 +465,38 @@ class EmbeddingEngine:
                 "--log-disable",
             ]
             self.log.info("starting local embedding server on %s:%s", host, port)
+            self._stderr_file = tempfile.TemporaryFile()
+            preexec = _set_parent_death_signal if _LIBC is not None else None
             self._proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=self._stderr_file,
                 start_new_session=True,
+                preexec_fn=preexec,
             )
-            atexit.register(self.close)
+            if not self._atexit_registered:
+                atexit.register(self.close)
+                self._atexit_registered = True
             deadline = time.monotonic() + 60.0
             exited_at: float | None = None
             while time.monotonic() < deadline:
-                if self._is_healthy():
+                state, detail = self._ready_state()
+                if state == "ok":
                     if self._proc.poll() is not None:
                         # Another process won the port race and is serving.
                         self._proc = None
+                        self._close_stderr()
                     return
+                if state in ("mismatch", "unverified"):
+                    if self._proc.poll() is not None:
+                        self._proc = None
+                        self._close_stderr()
+                        raise SemanticUnavailable(
+                            self._identity_error(state, detail)
+                        )
+                    self.close()
+                    raise SemanticUnavailable(self._identity_error(state, detail))
                 if self._proc.poll() is not None:
                     if exited_at is None:
                         exited_at = time.monotonic()
@@ -320,14 +504,21 @@ class EmbeddingEngine:
                     # same local server: give its health check a moment.
                     if time.monotonic() - exited_at > 5.0:
                         rc = self._proc.returncode
+                        tail = self._stderr_tail()
                         self._proc = None
+                        self._close_stderr()
+                        extra = f"; stderr: {tail}" if tail else ""
                         raise SemanticUnavailable(
-                            f"llama-server exited during startup (rc={rc}); "
+                            f"llama-server exited during startup (rc={rc}){extra}; "
                             "check [semantic] model_path / llama_server"
                         )
                 time.sleep(0.2)
+            tail = self._stderr_tail()
             self.close()
-            raise SemanticUnavailable("llama-server did not become healthy within 60s")
+            extra = f"; stderr: {tail}" if tail else ""
+            raise SemanticUnavailable(
+                f"llama-server did not become healthy within 60s{extra}"
+            )
 
     def embed_texts(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
         if not texts:
@@ -382,14 +573,34 @@ class EmbeddingEngine:
     def close(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is None:
-            return
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001
+        if proc is not None:
             try:
-                proc.kill()
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=5)
+                        except Exception:  # noqa: BLE001
+                            pass
+                else:
+                    try:
+                        proc.wait(timeout=1)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+        self._close_stderr()
+        if self._atexit_registered:
+            self._atexit_registered = False
+            try:
+                atexit.unregister(self.close)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -413,18 +624,22 @@ def build_index(
     batch = int(batch_size if batch_size is not None else sem.batch_size)
     batch = max(1, min(256, batch))
     sig = index_signature(sem)
+    ident = model_file_identity(sem)
     db = _SemanticDB(cfg.storage.semantic_db_path, readonly=False)
     try:
-        db.conn.executescript(_SEMANTIC_SCHEMA)
-        db.conn.commit()
         meta = {}
         try:
             meta = db.meta()
         except SemanticUnavailable:
             meta = {}
         old_sig = meta.get("signature")
-        if rebuild or (old_sig and old_sig != sig):
+        config_changed = bool(old_sig) and (
+            old_sig != sig or not _meta_model_matches(meta, sem)
+        )
+        if rebuild or config_changed:
             db.clear()
+        if db.page_size() != 8192 and db.count() == 0:
+            db.vacuum_with_page_size(8192)
         db.delete_other_models(sem.model, dims)
         existing = db.hashes(sem.model, dims)
         sources = store.embedding_sources()
@@ -481,6 +696,9 @@ def build_index(
             "dimensions": str(dims),
             "max_chars": str(int(sem.max_chars)),
             "pooling": sem.pooling,
+            "model_path": ident["model_path"],
+            "model_size": ident["model_size"],
+            "model_mtime_ns": ident["model_mtime_ns"],
             "indexed_at": now,
             "count": str(indexed),
         })
@@ -513,9 +731,13 @@ def index_status(cfg: Config) -> dict:
         info["built"] = bool(meta.get("signature"))
         info["indexed_at"] = meta.get("indexed_at")
         info["indexed_messages"] = db.count(sem.model, int(sem.dimensions))
-        if meta.get("signature") and meta.get("signature") != index_signature(sem):
-            info["stale_config"] = True
+        if meta.get("signature"):
+            if meta.get("signature") != index_signature(sem) or not _meta_model_matches(
+                meta, sem
+            ):
+                info["stale_config"] = True
         info["built_model"] = meta.get("model")
+        info["built_pooling"] = meta.get("pooling")
         info["built_dimensions"] = (
             int(meta["dimensions"]) if meta.get("dimensions", "").isdigit() else None
         )
@@ -550,11 +772,10 @@ def semantic_rank(
     if not q:
         raise ValueError("semantic search query must not be empty")
     db = _SemanticDB(cfg.storage.semantic_db_path, readonly=True)
+    eng = None
+    owned = False
     try:
-        try:
-            meta = db.meta()
-        except SemanticUnavailable:
-            raise
+        meta = db.meta()
         sig = index_signature(sem)
         if not meta.get("signature") or meta.get("signature") != sig:
             if not meta.get("signature"):
@@ -562,30 +783,38 @@ def semantic_rank(
                     "semantic index is empty; run: wparchive semantic-index"
                 )
             raise SemanticUnavailable(
-                "semantic index was built with a different model/dimensions; "
+                "semantic index was built with a different model/dimensions/pooling; "
+                "run: wparchive semantic-index --rebuild"
+            )
+        if not _meta_model_matches(meta, sem):
+            raise SemanticUnavailable(
+                "semantic index was built with a different model file; "
                 "run: wparchive semantic-index --rebuild"
             )
         dims = int(meta.get("dimensions") or sem.dimensions)
-        vectors = db.vectors(sem.model, dims)
-        if not vectors:
+        indexed_total = db.count(sem.model, dims)
+        if indexed_total <= 0:
             raise SemanticUnavailable(
                 "semantic index is empty; run: wparchive semantic-index"
             )
+
+        eng = engine if engine is not None else EmbeddingEngine(sem)
+        owned = engine is None
+        try:
+            qvec = finalize_vector(eng.embed_query(q), dims)
+        finally:
+            if owned:
+                eng.close()
+                eng = None
+
+        rows = store.semantic_candidates(
+            chat=chat, sender=sender, date_from=date_from, date_to=date_to,
+            deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
+        )
+        vectors = db.vectors_for_ids([int(r["id"]) for r in rows], sem.model, dims)
     finally:
         db.close()
 
-    eng = engine if engine is not None else EmbeddingEngine(sem)
-    owned = engine is None
-    try:
-        qvec = finalize_vector(eng.embed_query(q), dims)
-    finally:
-        if owned:
-            eng.close()
-
-    rows = store.semantic_candidates(
-        chat=chat, sender=sender, date_from=date_from, date_to=date_to,
-        deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
-    )
     threshold = sem.min_score if min_score is None else float(min_score)
     scored: list[tuple[sqlite3.Row, float]] = []
     for row in rows:
@@ -596,7 +825,7 @@ def semantic_rank(
         if len(vec) != len(qvec):
             continue
         score = float(math.sumprod(vec, qvec))
-        if score >= threshold:
+        if math.isfinite(score) and score >= threshold:
             scored.append((row, score))
     # score descending; preserve candidate order (newest first) on ties
     scored.sort(key=lambda item: int(item[0]["id"]), reverse=True)
@@ -604,7 +833,7 @@ def semantic_rank(
     info = {
         "model": sem.model,
         "dimensions": dims,
-        "indexed_messages": int(meta.get("count") or len(vectors)),
+        "indexed_messages": int(meta.get("count") or indexed_total),
         "indexed_at": meta.get("indexed_at"),
     }
     return scored, info

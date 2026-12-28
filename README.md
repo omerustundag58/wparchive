@@ -43,6 +43,8 @@ salt-okunur sorgu katmanını (`ArchiveService`) kullanır.
 
 ## Kurulum
 
+Python **3.12+** gerekir (anlamsal arama `math.sumprod` kullanır).
+
 ```bash
 python3 -m venv /home/omer/wparchive/.venv
 /home/omer/wparchive/.venv/bin/pip install -e /home/omer/wparchive
@@ -127,8 +129,13 @@ kullanılır.
 Yerel embedding modeli **Qwen3-Embedding-0.6B** (GGUF, q8_0, çok dilli),
 llama.cpp `llama-server` üzerinden çalışır; bulut/API anahtarı gerekmez.
 `[semantic] url` boşsa wparchive ilk aramada `127.0.0.1:8084` üzerinde özel
-bir `llama-server` başlatır ve süreç çıkışında durdurur. Harici çalışan bir
-llama-server kullanmak için `url` ayarlanır.
+bir `llama-server` başlatır ve süreç çıkışında durdurur (Linux'ta üst süreç
+SIGTERM/SIGKILL alsa bile `PDEATHSIG` ile alt süreç temizlenir). Harici çalışan
+bir llama-server kullanmak için `url` ayarlanır. Portta zaten sağlıklı bir
+sunucu varsa wparchive `/props` üzerinden model yolunu doğrular; farklı veya
+doğrulanamayan bir modeli asla kullanmaz. Web arayüzü uygulama ömrü boyunca tek
+bir embedding motoru paylaşır; her aramada model yeniden yüklenmez ve eşzamanlı
+istekler birbirinin sunucusunu kapatmaz.
 
 Model dosyası (bir kez):
 
@@ -168,12 +175,16 @@ $W semantic-index --json
 
 Vektörler `semantic/embeddings.sqlite` dosyasında (ana DB'den ayrı,
 yeniden üretilebilir, yedeklere dahil değil) tutulur; yalnızca metni veya
-altyazısı olan mesajlar gömülür, silinen orijinaller de aranabilir. Model,
-boyut veya `max_chars` değişince `--rebuild` gerekir. Yeni canlı mesajların
-indekse girmesi için `wparchive-semantic.timer` 15 dakikada bir artımlı
-`semantic-index --quiet` çalıştırır; değişiklik yoksa embedding sunucusu
-başlatılmaz. Sunucu yerel `llama-server` olduğundan `--threads` CPU
-kullanımını, istenirse llama.cpp Vulkan derlemesi GPU'yu kullanır.
+altyazısı olan mesajlar gömülür, silinen orijinaller de aranabilir. İndeks
+imzası model, boyut, `max_chars` ve `pooling` değerlerini kapsar; ayrıca model
+dosyasının yolu/boyutu/değişim zamanı saklanıp doğrulanır. Bunlardan biri
+değişince arama net bir hata verir ve `--rebuild` gerekir. Yeni indeks 8192
+baytlık sayfalarla oluşturulur; rebuild sırasında eski 4096 baytlık indeks de
+otomatik olarak sıkıştırılır. Yeni canlı mesajların indekse girmesi için
+`wparchive-semantic.timer` 15 dakikada bir artımlı `semantic-index --quiet`
+çalıştırır; değişiklik yoksa embedding sunucusu başlatılmaz. Sunucu yerel
+`llama-server` olduğundan `--threads` CPU kullanımını, istenirse llama.cpp
+Vulkan derlemesi GPU'yu kullanır.
 
 ### Sağlık kontrolü (`doctor`)
 
@@ -185,8 +196,10 @@ dosya oluşturmaz/değiştirmez/silmez. Kontroller: DB `quick_check` ve
 `foreign_key_check`, tablo sayımları, FTS5 tutarlılığı (`messages_fts_docsize`
 shadow tablosu ile), kayıtlı eksik medya dosyaları (legacy yol çözümlemesiyle),
 sahipsiz medya dosyaları, disk/DB boyutu, en yeni yedek yaşı ve yedek sayısı,
-oturum DB'si. Kritik sorun varsa çıkış kodu `1`, sağlıklıysa `0` döner; uyarılar
-çıkış kodunu değiştirmez. Bir kontrol beklenmeyen bir ortam/izin hatasıyla
+oturum DB'si ve anlamsal indeks durumu (etkinse: kurulu mu, yapılandırma/model
+dosyası uyumlu mu, arşivden 50+ mesaj geride mi). Kritik sorun varsa çıkış
+kodu `1`, sağlıklıysa `0` döner; uyarılar (semantik dahil) çıkış kodunu
+değiştirmez. Bir kontrol beklenmeyen bir ortam/izin hatasıyla
 çalışamazsa fail-closed davranılarak kritik sayılır (asla sağlıklı raporlanmaz).
 `--json` stdout'a tek JSON belgesi yazar; loglar stderr'e gider.
 
@@ -407,7 +420,7 @@ etkinleşir.
 cd /home/omer/wparchive && .venv/bin/python -m pytest tests/ -q
 ```
 
-143 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
+154 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
 (bulunan/bulunamayan/mezar taşı kurtarma), toplu transaction/rollback, geçiş
 migration'ı, foto WebP+EXIF-GPS, video 720p (gerçek ffmpeg), ses Opus,
 sticker/belge olduğu gibi, sıkıştırma işe yaramazsa orijinali saklama,
@@ -419,7 +432,10 @@ MCP araçları/işaretleri/salt-okunurluk + bağlam aracı, anlamsal indeks
 (artımlı/rebuild/eski kayıt temizleme, sahte embedding motoru ile sıralama +
 tüm filtreler + sayfalama, indeks yoksa/uyumsuzsa hata), CLI/MCP/web anlamsal
 arama ve `doctor` kontrolleri (sağlıklı arşiv, eksik medya, eski yedek,
-bozuk/okunamayan DB, kapatılmış arşivde yan dosya oluşturmama, salt-okunurluk).
+bozuk/okunamayan DB, kapatılmış arşivde yan dosya oluşturmama, salt-okunurluk,
+anlamsal indeks durumu/uyarıları), anlamsal indeks imzası (pooling/model dosyası
+değişimi), bozuk vektör/geçersiz vektör hataları, 8192 bayt sayfa boyutu, web
+başına tek embedding motoru ve yanlış/doğrulanamayan sunucuyu reddetme.
 
 ## Bilinen sınırlar
 
@@ -434,6 +450,7 @@ bozuk/okunamayan DB, kapatılmış arşivde yan dosya oluşturmama, salt-okunurl
   Qwen3-Embedding-0.6B q8_0 ~610 MB); indeks dosyası `semantic/embeddings.sqlite`
   ana yedeğe dahil değildir ve `semantic-index` ile yeniden üretilebilir.
   Yalnızca metni/altyazısı olan mesajlar gömülür; görsel/ses içeriği ayrıca
-  çıkarılmaz.
+  çıkarılmaz. Arama sırasında yalnızca filtrelenen adayların vektörleri
+  okunur; filtre yoksa tüm indeks vektörleri belleğe alınır.
 - Durum (status) mesajları `status@broadcast` olarak `kind='status'` ile
   arşivlenir.

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from wparchive.config import load_config
+from wparchive.config import ensure_dirs, load_config
 
 
 def test_backup_defaults_and_mcp_section(tmp_path):
@@ -79,3 +79,8 @@ def test_semantic_config_section_and_defaults(tmp_path):
     assert cfg2.semantic.model == "qwen3-embedding-0.6b"
     assert cfg2.semantic.dimensions == 512
     assert cfg2.semantic.min_score == 0.65
+
+
+def test_ensure_dirs_creates_semantic_dir(cfg):
+    assert cfg.storage.semantic_dir.is_dir()
+    assert (cfg.storage.semantic_dir.stat().st_mode & 0o777) == 0o700

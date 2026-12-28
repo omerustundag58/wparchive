@@ -18,6 +18,13 @@ from wparchive.doctor import render_text, run_doctor
 NOW = datetime(2026, 12, 28, 12, 0, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _semantic_disabled_by_default(cfg):
+    # Existing health tests focus on the core archive; semantic checks have
+    # dedicated tests below that enable the feature and build an index.
+    cfg.semantic.enabled = False
+
+
 def _conf(cfg) -> str:
     path = cfg.storage.root / "test-config.toml"
     path.write_text(f'[storage]\nroot = "{cfg.storage.root}"\n', encoding="utf-8")
@@ -489,3 +496,84 @@ def test_doctor_opens_readonly_file(cfg, store, monkeypatch):
     finally:
         db.chmod(0o644)
     assert db.read_bytes() == before
+
+
+# ---------------------------------------------------------------- semantic
+class _DoctorFakeEngine:
+    def embed_texts(self, texts, *, query=False):
+        return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    def close(self):
+        pass
+
+
+def test_doctor_semantic_index_checks(cfg, store, monkeypatch):
+    from wparchive.semantic import build_index
+
+    _patch_disk(monkeypatch)
+    _seed(store)
+    _backup_file(cfg, NOW - timedelta(hours=1))
+    _session(cfg)
+    cfg.semantic.enabled = True
+    cfg.semantic.model = "doctor-fake-model"
+    cfg.semantic.dimensions = 4
+    cfg.semantic.min_score = 0.0
+
+    # Enabled but no index yet -> warning, not critical
+    report = run_doctor(cfg, now=NOW)
+    assert report["healthy"] is True and report["critical"] == 0
+    assert report["semantic"]["enabled"] is True
+    assert report["semantic"]["built"] is False
+    assert ("semantic", "warning") in _issue_pairs(report)
+    assert "semantic : not built" in render_text(report)
+
+    build_index(store, cfg, engine=_DoctorFakeEngine())
+    report = run_doctor(cfg, now=NOW)
+    assert ("semantic", "warning") not in _issue_pairs(report)
+    assert report["semantic"]["built"] is True
+    assert report["semantic"]["eligible_messages"] == 1
+    assert report["semantic"]["indexed_messages"] == 1
+    assert "semantic : ok" in render_text(report)
+
+    # Changing pooling makes the index stale and surfaces a warning
+    cfg.semantic.pooling = "mean"
+    report = run_doctor(cfg, now=NOW)
+    assert report["healthy"] is True
+    assert report["semantic"]["stale_config"] is True
+    assert ("semantic", "warning") in _issue_pairs(report)
+    assert "semantic : STALE CONFIG" in render_text(report)
+
+    # Disabled feature is informational only
+    cfg.semantic.enabled = False
+    report = run_doctor(cfg, now=NOW)
+    assert ("semantic", "warning") not in _issue_pairs(report)
+    assert report["semantic"]["enabled"] is False
+    assert "semantic : disabled" in render_text(report)
+
+
+def test_doctor_semantic_lag_warning(cfg, store, monkeypatch):
+    from wparchive import normalize as nz
+    from wparchive.semantic import build_index
+
+    _patch_disk(monkeypatch)
+    _seed(store)
+    _backup_file(cfg, NOW - timedelta(hours=1))
+    _session(cfg)
+    cfg.semantic.enabled = True
+    cfg.semantic.model = "doctor-lag-model"
+    cfg.semantic.dimensions = 4
+    cfg.semantic.min_score = 0.0
+    build_index(store, cfg, engine=_DoctorFakeEngine())
+    for i in range(60):
+        store.store_message(nz.normalize_message({
+            "msg_id": f"lag-{i}", "chat_jid": "1203630001@g.us",
+            "chat_name": "Test Grubu",
+            "sender_jid": "15551234567@s.whatsapp.net", "sender_name": "Ali",
+            "sent_at": "2026-12-14T11:00:00+00:00", "kind": "text",
+            "text": f"yeni mesaj {i}",
+        }))
+    report = run_doctor(cfg, now=NOW)
+    assert report["semantic"]["eligible_messages"] == 61
+    assert report["semantic"]["indexed_messages"] == 1
+    assert any(i["check"] == "semantic" and "lags archive" in i["message"]
+               for i in report["issues"])

@@ -21,6 +21,7 @@ import html
 import json
 import logging
 import re
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import urlencode
@@ -30,6 +31,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from .config import Config
 from .normalize import mask_jid
+from .semantic import SemanticUnavailable
+from .service import ArchiveService
 from .store import Store
 
 log = logging.getLogger("wparchive.web")
@@ -345,7 +348,17 @@ def _pager(base: dict, page: int, pages: int) -> str:
 
 
 def create_app(store: Store, cfg: Config) -> FastAPI:
-    app = FastAPI(title="wparchive", docs_url=None, redoc_url=None)
+    service = ArchiveService(store, cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            service.close()
+
+    app = FastAPI(title="wparchive", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app.state.archive_service = service
 
     @app.get("/", response_class=HTMLResponse)
     def ui(
@@ -371,10 +384,6 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
                           has_media, mode])
 
         if has_filter and mode == "semantic":
-            from .semantic import SemanticUnavailable
-            from .service import ArchiveService
-
-            service = ArchiveService(store, cfg)
             try:
                 data = service.semantic_search(
                     q=q or "", chat=chat or None, sender=sender or None,
@@ -397,8 +406,6 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
             except (SemanticUnavailable, ValueError) as exc:
                 body = (f'<div class="empty">Anlamsal arama kullanılamıyor: '
                         f'{_esc(str(exc))}</div>')
-            finally:
-                service.close()
         elif has_filter:
             rows = store.search(q=q or None, chat=chat or None, sender=sender or None,
                                 date_from=f, date_to=t, deleted=deleted_flag,
@@ -522,10 +529,6 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         has_media_flag = None if has_media < 0 else bool(has_media)
         f, t = _date_range_from_to(from_ or None, to or None)
         if mode == "semantic":
-            from .semantic import SemanticUnavailable
-            from .service import ArchiveService
-
-            service = ArchiveService(store, cfg)
             try:
                 data = service.semantic_search(
                     q=q or "", chat=chat or None, sender=sender or None,
@@ -536,8 +539,6 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
                 )
             except (SemanticUnavailable, ValueError) as exc:
                 raise HTTPException(400, str(exc)) from exc
-            finally:
-                service.close()
             data["results"] = [
                 _row_json(r, cfg.storage.root) for r in data["results"]
             ]

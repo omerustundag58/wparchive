@@ -358,3 +358,142 @@ def test_embedding_engine_external_server_unreachable():
     with pytest.raises(SemanticUnavailable, match="not reachable"):
         engine.embed_texts(["hello"], query=True)
     engine.close()
+
+
+def test_normalize_vector_rejects_zero_and_non_finite():
+    from wparchive.semantic import normalize_vector
+
+    for bad in ([0.0, 0.0], [float("nan"), 1.0], [float("inf"), 1.0]):
+        with pytest.raises(SemanticUnavailable, match="zero/non-finite"):
+            normalize_vector(bad)
+    with pytest.raises(SemanticUnavailable, match="empty vector"):
+        normalize_vector([])
+
+
+def test_pooling_and_model_file_change_invalidate_index(cfg, store, monkeypatch):
+    _setup(cfg)
+    _seed(store)
+    build_index(store, cfg, engine=FakeEngine())
+    monkeypatch.setattr(service_mod, "EmbeddingEngine", FakeEngine)
+    service = ArchiveService(store, cfg)
+
+    cfg.semantic.pooling = "mean"
+    with pytest.raises(SemanticUnavailable, match="--rebuild"):
+        service.semantic_search("kedi")
+    status = index_status(cfg)
+    assert status["stale_config"] is True
+    assert status["built_pooling"] == "last"
+
+    cfg.semantic.pooling = "last"
+    cfg.semantic.model_path = str(cfg.storage.root / "other-model.gguf")
+    with pytest.raises(SemanticUnavailable, match="different model file"):
+        service.semantic_search("kedi")
+    assert index_status(cfg)["stale_config"] is True
+
+    # Rebuilding with the new file identity clears the stale flag.
+    build_index(store, cfg, engine=FakeEngine(), rebuild=True)
+    assert index_status(cfg).get("stale_config") is not True
+
+
+def test_corrupt_vector_blob_is_friendly_error(cfg, store, monkeypatch):
+    import sqlite3
+
+    _setup(cfg)
+    _seed(store)
+    build_index(store, cfg, engine=FakeEngine())
+    monkeypatch.setattr(service_mod, "EmbeddingEngine", FakeEngine)
+    conn = sqlite3.connect(cfg.storage.semantic_db_path)
+    try:
+        conn.execute(
+            "UPDATE embeddings SET vector = ? WHERE message_id = ?",
+            (b"\x00\x01", _seed_id(store, "m1")),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    with pytest.raises(SemanticUnavailable, match="corrupt vector"):
+        ArchiveService(store, cfg).semantic_search("kedi")
+
+
+def test_semantic_db_page_size_and_subset_vectors(cfg, store):
+    from wparchive.semantic import _SemanticDB
+
+    _setup(cfg)
+    _seed(store)
+    build_index(store, cfg, engine=FakeEngine())
+    db = _SemanticDB(cfg.storage.semantic_db_path, readonly=True)
+    try:
+        assert db.page_size() == 8192
+        id1 = _seed_id(store, "m1")
+        vecs = db.vectors_for_ids([id1], "fake-model", 4)
+        assert set(vecs) == {id1}
+        assert db.vectors_for_ids([], "fake-model", 4) == {}
+    finally:
+        db.close()
+
+
+def test_build_index_clamps_batch_size(cfg, store):
+    _setup(cfg)
+    _seed(store)
+    stats = build_index(store, cfg, engine=FakeEngine(), batch_size=999)
+    assert stats["embedded"] == 5 and stats["batches"] == 1
+
+
+def test_semantic_disabled_cli(cfg, store, capsys):
+    _setup(cfg)
+    _seed(store)
+    conf = cfg.storage.root / "disabled.toml"
+    conf.write_text(
+        f'[storage]\nroot = "{cfg.storage.root}"\n'
+        '[semantic]\nenabled = false\nmodel = "fake-model"\ndimensions = 4\n',
+        encoding="utf-8",
+    )
+    assert main(["-c", str(conf), "semantic-index"]) == 1
+    assert "disabled" in capsys.readouterr().err
+    assert main(["-c", str(conf), "search", "kedi", "--semantic"]) == 1
+    assert "disabled" in capsys.readouterr().err
+
+
+def test_semantic_web_shares_single_engine(cfg, store, monkeypatch):
+    from fastapi.testclient import TestClient
+    from wparchive.web import create_app
+
+    _setup(cfg)
+    _seed(store)
+    build_index(store, cfg, engine=FakeEngine())
+    monkeypatch.setattr(service_mod, "EmbeddingEngine", FakeEngine)
+    app = create_app(store, cfg)
+    with TestClient(app) as client:
+        assert client.get("/search", params={"q": "kedi", "mode": "semantic"}).status_code == 200
+        eng = app.state.archive_service._engine
+        assert isinstance(eng, FakeEngine) and not eng.closed
+        assert client.get(
+            "/search", params={"q": "araba", "mode": "semantic"}
+        ).status_code == 200
+        assert app.state.archive_service._engine is eng
+        assert eng.closed is False
+    assert eng.closed is True
+
+
+def test_embedding_engine_refuses_wrong_or_unverifiable_server(monkeypatch, tmp_path):
+    from wparchive.config import SemanticConfig
+    from wparchive.semantic import EmbeddingEngine
+
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"fake model")
+    cfg = SemanticConfig(url="http://127.0.0.1:9", model_path=str(model))
+    engine = EmbeddingEngine(cfg)
+    monkeypatch.setattr(engine, "_is_healthy", lambda: True)
+    monkeypatch.setattr(
+        engine, "_probe_model_path",
+        lambda: (True, str(tmp_path / "other.gguf")),
+    )
+    with pytest.raises(SemanticUnavailable, match="different model"):
+        engine.ensure_server()
+    monkeypatch.setattr(engine, "_probe_model_path", lambda: (False, "HTTP 404"))
+    with pytest.raises(SemanticUnavailable, match="could not verify"):
+        engine.ensure_server()
+    monkeypatch.setattr(engine, "_probe_model_path", lambda: (True, str(model)))
+    engine.ensure_server()  # matching model is adopted without spawning
+    assert engine._proc is None
+    engine.close()
