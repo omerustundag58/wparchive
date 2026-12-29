@@ -31,7 +31,13 @@ Documented simplifications
   so the result may legitimately be in the past for the sender's intent).
   Two-part dotted numbers stay *clock times* when they are ambiguous
   (day < 13 and no leading zero), so ``9.30`` is 09:30 while ``25.12`` and
-  ``05.01`` are dates.
+  ``05.01`` are dates.  A dotted pair that reads as a valid ``HH.MM`` clock
+  and is introduced by ``saat`` or followed by a locative suffix
+  (``saat 17.10da``, ``17.10'da``) is always a time, never a date.
+- ``24 Aralık`` / ``aralık 24`` / ``December 24``    -> that date (next
+  occurrence without a year).  A month name without a day is only a weak
+  temporal cue (no date), since e.g. ``aralık`` also means "interval".
+- ``saat 21 00`` / ``saat 21:00`` / ``saat 21.30`` are all clock times.
 - ``bugün``/``today``                               -> the *local* date of the
   message, so a message sent 23:30 UTC (= 02:30 local next day) resolves
   "bugün" to the next local calendar day.
@@ -45,11 +51,23 @@ Documented simplifications
 
 Confidence model (capped at 0.98)
 ---------------------------------
-- explicit reminder cue (``hatırlat``, ``unutma``, ``remind me``, ...): 0.55
+- strong reminder cues (imperative ``hatırlat``, ``unutma``/``unutmayın``,
+  ``takvim(e) ekle``, ``remind me``, ``don't forget``, ``remember to``):
+  base 0.55; weak cues (``not al(acağım)``, ``ajanda``): base 0.40.
 - + date word: 0.25, + explicit clock time: 0.10 (day-part only: 0.05),
-  + obligation noun: 0.10
-- no reminder cue but obligation noun + date word: 0.40 (+0.05 with clock)
-- obligation noun + explicit clock, no date word: 0.35
+  + obligation noun: 0.10.
+- no reminder cue but obligation noun + date word: 0.40 (+0.05 with clock);
+  obligation noun + explicit clock, no date word: 0.35.
+- past-tense / regret forms are not cues at all: ``unuttum`` (I forgot),
+  ``hatırlattın``/``hatırlattı``/``hatırlatıyorum``/``hatırlatmak istedim``
+  (statements about past reminders), ``not aldım``/``not tuttum`` (already
+  done).  Imperatives and commitments survive (``hatırlat``,
+  ``hatırlatırım``, ``unutmayın``, ``not alacağım``).
+- a bare cue word with no date/time/noun only stays actionable with an
+  explicit object (``bunu hatırlat``, ``şunu unutma``, ``remember to call``)
+  at 0.55; otherwise it scores 0.30 (below the default threshold), so
+  "Unutma", "Kanka not alicam", "Ajanda aldım", "thanks for the reminder"
+  stay noise.
 - everything else (obligation alone, date word alone, noun+day-part) is
   rejected as noise, so "bugün hava güzel" never becomes a task.
 
@@ -171,12 +189,13 @@ def _tr_fold(text: str) -> str:
 # Cue patterns (written in *folded* form: every i/ı/İ becomes "i")
 # --------------------------------------------------------------------------
 
+# Reminder cues. "Strong" cues are genuine reminder requests; "weak" cues
+# (not al, ajanda) only create tasks when backed by a date/time/noun.
+# Past-tense / regret forms (unuttum, hatırlattın, not aldım) never cue.
 _REMIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("hatirlat", re.compile(r"\bhatirlat")),
-    ("unutma", re.compile(r"\bsakin\s+unutma\b|\bunutma\b|\bunuttum\b|\bunutmayin\b")),
-    ("not_al", re.compile(r"\bnot\s+al|\bnot\s+tut")),
+    ("unutma", re.compile(r"\bsakin\s+unutma\b|\bunutma\b|\bunutmayin\b")),
     ("takvim", re.compile(r"\btakvim")),
-    ("ajanda", re.compile(r"\bajanda|\baganda\b")),
     (
         "en_remind",
         re.compile(
@@ -184,6 +203,27 @@ _REMIND_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\bdo\s+not\s+forget\b|\bremember\s+to\b|\bsave\s+the\s+date\b"
         ),
     ),
+    ("not_al", re.compile(r"\bnot\s+al(?!d)|\bnot\s+tut(?!tum\b|tuk\b)")),
+    ("ajanda", re.compile(r"\bajanda|\baganda\b")),
+)
+_STRONG_CUES = frozenset({"hatirlat", "unutma", "takvim", "en_remind"})
+
+# "hatırlat" + person/past/infinitive endings = statement about the past
+# ("hatırlattın", "hatırlattı", "hatırlatıyorum", "hatırlatmak istedim"),
+# not a request. Imperatives and commitments (hatırlat, hatırlatırım,
+# hatırlatıcı, hatırlatma(n)) still count.
+_RE_HATIRLAT_FORM = re.compile(r"\bhatirlat\w*")
+_RE_HATIRLAT_PAST = re.compile(
+    r"(?:tin|tim|tik|tiniz|ti|tiyor|tigi|tigim|tigin|iyor|mis|mistir|misti|mak|mek)"
+)
+
+# An explicit object keeps a bare cue word actionable: "bunu hatırlat",
+# "şunu unutma", "remember to call". Without it ("Unutma", "reminder"),
+# the message has no content to act on.
+_OBJECT_HINT = re.compile(
+    r"\b(bunu|şunu|onu|bunlar|bunlari|şunlari|onlari|beni|bizi|seni|sizi"
+    r"|bana|bize|buna|şuna|ona|bunun|onun|this|that|these|those)\b"
+    r"|\b(?:remember|forget)\s+(?:to|about|that)\b"
 )
 
 _NOUN_PATTERN = re.compile(
@@ -202,9 +242,27 @@ _WEEKDAY_INDEX = {
     "friday": 4, "saturday": 5, "sunday": 6,
 }
 
+# Turkish (folded) + English month names; "24 aralık" / "aralık 24" /
+# "December 24" are dates, a month name without a day is only a weak
+# temporal cue ("aralık" alone also means "interval" in Turkish).
+_MONTHS: dict[str, int] = {
+    "ocak": 1, "şubat": 2, "subat": 2, "mart": 3, "nisan": 4, "mayis": 5,
+    "haziran": 6, "temmuz": 7, "ağustos": 8, "agustos": 8, "eylül": 9,
+    "eylul": 9, "ekim": 10, "kasim": 11, "aralik": 12,
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5,
+    "june": 6, "july": 7, "august": 8, "september": 9, "october": 10,
+    "november": 11, "december": 12,
+}
+_RE_MONTH_DATE = re.compile(
+    r"\b(?:(?P<d1>\d{1,2})\s+)?(?P<mo>"
+    + "|".join(sorted(_MONTHS, key=len, reverse=True))
+    + r")(?:['’ʼ´]?(?:t[ae]|d[ae]))?\b(?:\s*,?\s*(?P<y>\d{4}))?(?:\s+(?P<d2>\d{1,2}))?"
+)
+
 # Absolute numeric dates: "25.12", "15.01.2027" (folded text, dot separator).
-# Ambiguous dot-clock times ("9.30" = 09:30) are rejected in _find_abs_date.
+# Disambiguated against dot-clock times in _find_abs_date.
 _RE_ABS_DATE = re.compile(r"\b(?P<d>\d{1,2})\.(?P<mo>\d{1,2})(?:\.(?P<y>\d{2,4}))?(?!\d)")
+_RE_LOCATIVE_TAIL = re.compile(r"['’ʼ´]?\s*(?:te|ta|de|da)\b")
 
 # Ordered by priority: first match wins.
 _DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -225,7 +283,9 @@ _DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("this_week", re.compile(r"\bbu\s+hafta\b|\bthis\s+week\b")),
 )
 
-_RE_SAAT = re.compile(r"\bsaat\s+(\d{1,2})(?:\s*[:.]\s*(\d{2}))?(?![.:]\d)")
+_RE_SAAT = re.compile(
+    r"\bsaat\s+(?P<h>\d{1,2})(?:\s*[:.]\s*(?P<m1>\d{2})|\s+(?P<m2>\d{2}))?(?![.:]?\d)"
+)
 _RE_AT = re.compile(
     r"\bat\s+(\d{1,2})(?:\s*[:.]\s*(\d{2}))?(?:\s*(a\.?m\.?|p\.?m\.?))?(?![.:]\d)"
 )
@@ -259,6 +319,12 @@ def _valid_hm(h: str | int, m: str | int | None) -> tuple[int, int] | None:
 
 def _find_remind(folded: str) -> str | None:
     for name, rx in _REMIND_PATTERNS:
+        if name == "hatirlat":
+            for m in _RE_HATIRLAT_FORM.finditer(folded):
+                rest = m.group(0)[len("hatirlat"):]
+                if not _RE_HATIRLAT_PAST.fullmatch(rest):
+                    return name  # at least one non-past occurrence
+            continue
         if rx.search(folded):
             return name
     return None
@@ -269,17 +335,49 @@ def _find_noun(folded: str) -> str | None:
     return m.group(0) if m else None
 
 
+def _find_month_date(folded: str) -> tuple[str, int | tuple[int, int, int]] | None:
+    """``24 aralık`` / ``aralık 24`` / ``December 24`` -> absolute date.
+
+    A month name without a day is only a temporal cue (``month_only``).
+    """
+    m = _RE_MONTH_DATE.search(folded)
+    if not m:
+        return None
+    month = _MONTHS.get(m.group("mo"))
+    if month is None:
+        return None
+    day = m.group("d1") or m.group("d2")
+    year = m.group("y")
+    if day is None:
+        return "month_only", month
+    day = int(day)
+    if not 1 <= day <= 31:
+        return None
+    return "absolute", (int(year) if year else 0, month, day)
+
+
 def _find_abs_date(folded: str) -> tuple[str, tuple[int, int, int]] | None:
-    """Match ``d.m[.yyyy]`` numeric dates; skip dot-clock times heuristically."""
+    """Match ``d.m[.yyyy]`` numeric dates; skip dot-clock times.
+
+    A dotted pair that reads as a valid ``HH.MM`` clock is treated as a time,
+    not a date, when it is introduced by ``saat`` or followed by a Turkish
+    locative suffix (``17.10da``, ``17.10'da``).  Two-part dates without a
+    year need an unambiguous day (>= 13) or a leading zero ("05.01"), so
+    ``9.30`` stays 09:30.
+    """
     for m in _RE_ABS_DATE.finditer(folded):
         d_s, mo_s, y_s = m.group("d"), m.group("mo"), m.group("y")
         d, mo = int(d_s), int(mo_s)
         if not (1 <= d <= 31 and 1 <= mo <= 12):
             continue
+        looks_like_clock = _valid_hm(d, mo) is not None
+        before = folded[max(0, m.start() - 6):m.start()].rstrip()
+        after = folded[m.end():m.end() + 4]
+        if looks_like_clock and (
+            before.endswith("saat") or _RE_LOCATIVE_TAIL.match(after)
+        ):
+            continue
         if y_s is None:
-            # "9.30"/"10.11" are far more likely clock times than dates:
-            # only accept a two-part date when the day is unambiguous (>= 13)
-            # or a leading zero is written ("05.01").
             day_unambiguous = d >= 13 or (len(d_s) == 2 and d_s[0] == "0")
             month_leading_zero = len(mo_s) == 2 and mo_s[0] == "0"
             if not (day_unambiguous or month_leading_zero):
@@ -289,22 +387,24 @@ def _find_abs_date(folded: str) -> tuple[str, tuple[int, int, int]] | None:
 
 
 def _find_date(folded: str) -> tuple[str, int | tuple[int, int, int] | None] | None:
-    abs_hit = _find_abs_date(folded)
-    if abs_hit:
-        return abs_hit
+    """Relative words first, then month-name dates, then numeric dates."""
     for name, rx in _DATE_PATTERNS:
         m = rx.search(folded)
         if m:
             idx = _WEEKDAY_INDEX.get(m.group("wd")) if name == "weekday" else None
             return name, idx
-    return None
+    month = _find_month_date(folded)
+    if month:
+        return month
+    return _find_abs_date(folded)
 
 
 def _find_time(folded: str, cfg: TaskConfig) -> tuple[int, int, bool] | None:
     """Return (hour, minute, explicit_clock) or None."""
     m = _RE_SAAT.search(folded)
     if m:
-        hm = _valid_hm(m.group(1), m.group(2))
+        # "saat 14", "saat 14:30", "saat 14.30", "saat 21 00"
+        hm = _valid_hm(m.group("h"), m.group("m1") or m.group("m2"))
         if hm:
             return hm[0], hm[1], True
     m = _RE_AT.search(folded)
@@ -379,25 +479,33 @@ def _delta_days_for(
 def _confidence(
     *, remind: str | None,
     date_hit: tuple[str, int | tuple[int, int, int] | None] | None,
-    time_hit: tuple[int, int, bool] | None, noun: str | None,
+    time_hit: tuple[int, int, bool] | None, noun: str | None, folded: str,
 ) -> float | None:
     """Return confidence or None when the message must not become a task."""
-    if remind:
-        conf = 0.55
-        if date_hit:
-            conf += 0.25
-        if time_hit:
-            conf += 0.10 if time_hit[2] else 0.05
-        if noun:
-            conf += 0.10
-        return min(conf, 0.98)
+    has_date = date_hit is not None
     explicit_clock = time_hit is not None and time_hit[2]
-    if noun and (date_hit or explicit_clock):
-        conf = 0.40 if date_hit else 0.35
-        if date_hit and explicit_clock:
-            conf += 0.05
-        return min(conf, 0.98)
-    return None  # obligation alone / date alone / noun+day-part only: noise
+    if remind is None:
+        if noun and (has_date or explicit_clock):
+            conf = 0.40 if has_date else 0.35
+            if has_date and explicit_clock:
+                conf += 0.05
+            return min(conf, 0.98)
+        return None  # obligation alone / date alone / noun+day-part only: noise
+    if not (has_date or time_hit or noun):
+        # A bare cue word ("Unutma", "Kanka not alicam", "Ajanda aldım",
+        # "thanks for the reminder") has nothing to act on unless it carries
+        # an explicit object ("bunu hatırlat", "remember to call").
+        if remind in _STRONG_CUES and _OBJECT_HINT.search(folded):
+            return 0.55
+        return 0.30
+    conf = 0.55 if remind in _STRONG_CUES else 0.40
+    if has_date:
+        conf += 0.25
+    if time_hit:
+        conf += 0.10 if explicit_clock else 0.05
+    if noun:
+        conf += 0.10
+    return min(conf, 0.98)
 
 
 def _build_title(text: str, cfg: TaskConfig) -> str:
@@ -433,7 +541,9 @@ def _analyze_message(text: str, cfg: TaskConfig, sent_at_utc: datetime) -> dict 
     date_hit = _find_date(folded)
     time_hit = _find_time(folded, cfg)
 
-    conf = _confidence(remind=remind, date_hit=date_hit, time_hit=time_hit, noun=noun)
+    conf = _confidence(
+        remind=remind, date_hit=date_hit, time_hit=time_hit, noun=noun, folded=folded
+    )
     if conf is None or conf < cfg.min_confidence:
         return None
 

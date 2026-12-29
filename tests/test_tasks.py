@@ -342,6 +342,79 @@ def test_absolute_dates_and_dot_clock_disambiguation(tmp_path):
     assert by_msg["103"]["due_date"] == "2026-12-28"
 
 
+def test_past_regret_and_bare_cue_noise(tmp_path):
+    """Live-extraction noise: past regret / already-done / bare cue words."""
+    main = make_main_db(tmp_path)
+    noise = [
+        "Pardon unuttum",
+        "Bu kimdi unuttum",
+        "İsmini unuttum",
+        "Saçımı kestirmeyi unuttum",
+        "Hmm iyi hatırlattın",
+        "hatırlatmak istedim",
+        "hepinizi tek tek not aldım",
+        "Kanka not alicam",
+        "Benimde not tutmam lazım",
+        "Ajanda aldım",
+        "Unutma",
+        "thanks for the reminder",
+    ]
+    for i, text in enumerate(noise):
+        add_message(main, 1, str(100 + i), text, NOW_ISO)
+    tasks = tmp_path / "tasks" / "tasks.sqlite"
+    res = extract(main, tasks)
+    assert res["inserted"] == 0
+    assert list_tasks(tasks, status=None) == []
+
+
+def test_bare_cue_with_object_and_future_not_al(tmp_path):
+    main = make_main_db(tmp_path)
+    # explicit object keeps a bare strong cue actionable
+    add_message(main, 1, "101", "Şunu hatırlat", NOW_ISO)
+    # future intent + real content survives
+    add_message(main, 2, "201", "not al: proje teslimi haftaya", NOW_ISO)
+    # past "not aldım" is not a cue even with a date word
+    add_message(main, 2, "202", "yarınki toplantıyı not aldım", NOW_ISO)
+    tasks = tmp_path / "tasks" / "tasks.sqlite"
+    extract(main, tasks)
+    by_msg = {t["source_msg_id"]: t for t in list_tasks(tasks, status=None)}
+    assert set(by_msg) == {"101", "201"}
+    assert by_msg["101"]["due_date"] is None
+    assert by_msg["101"]["confidence"] == pytest.approx(0.55)
+    assert by_msg["201"]["due_date"] == "2027-01-04"  # haftaya = +7 days
+    assert by_msg["201"]["confidence"] >= 0.6
+
+
+def test_dot_clock_with_suffix_not_absolute_date(tmp_path):
+    """Live bug: 'saat 17.10da' must be 17:10 tomorrow, not 17 October."""
+    main = make_main_db(tmp_path)
+    add_message(main, 1, "101", "Yarın saat 17.10da veli toplantısı vardır",
+                "2026-12-28T12:00:00+00:00")
+    tasks = tmp_path / "tasks" / "tasks.sqlite"
+    extract(main, tasks)
+    t = list_tasks(tasks)[0]
+    assert t["due_date"] == TOMORROW
+    assert t["due_at"] == f"{TOMORROW}T14:10:00+00:00"  # 17:10 TR
+    assert t["all_day"] == 0
+
+
+def test_month_name_date_and_saat_hh_mm(tmp_path):
+    """Live bug: '24 Aralık ... saat 21 00' must be Dec 24 21:00 local."""
+    main = make_main_db(tmp_path)
+    add_message(main, 1, "101",
+                "Performans ödevleri 24 Aralık akşam saat 21 00 son.",
+                "2026-12-18T12:00:00+00:00")
+    add_message(main, 1, "102", "Sınav 3 Ocak'ta", NOW_ISO)  # day + month, all-day
+    tasks = tmp_path / "tasks" / "tasks.sqlite"
+    extract(main, tasks)
+    by_msg = {t["source_msg_id"]: t for t in list_tasks(tasks)}
+    assert by_msg["101"]["due_date"] == "2026-12-24"
+    assert by_msg["101"]["due_at"] == "2026-12-24T18:00:00+00:00"  # 21:00 TR
+    assert by_msg["101"]["all_day"] == 0
+    assert by_msg["102"]["due_date"] == "2027-01-03"
+    assert by_msg["102"]["due_at"] is None
+
+
 def test_readonly_apis_never_create(tmp_path):
     tasks = tmp_path / "missing" / "tasks.sqlite"
     for fn in (
