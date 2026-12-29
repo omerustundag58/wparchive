@@ -12,11 +12,15 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .extract import ExtractConfig
+from .tasks import TaskConfig
+
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_CONFIG_PATH = BASE_DIR / "config.toml"
 
 DEFAULTS = {
     "session_db_name": "wparchive_neonize.db",
+    "timezone": "Europe/Istanbul",
     "backup_keep_last": 24,
     "backup_keep_daily": 14,
     "backup_keep_weekly": 8,
@@ -59,6 +63,12 @@ DEFAULTS = {
     "semantic_timeout": 120.0,
     "semantic_min_score": 0.65,
     "semantic_query_instruction": "Given a search query, retrieve relevant WhatsApp messages that answer the query",
+    "extract_enabled": True,
+    "extract_ocr_langs": "tur+eng",
+    "extract_whisper_lang": "tr",
+    "extract_timeout": 300.0,
+    "tasks_min_confidence": 0.35,
+    "tasks_include_deleted": False,
 }
 
 
@@ -126,6 +136,22 @@ class StorageConfig:
     @property
     def semantic_db_path(self) -> Path:
         return self.semantic_dir / "embeddings.sqlite"
+
+    @property
+    def extract_dir(self) -> Path:
+        return self.root / "extract"
+
+    @property
+    def extract_db_path(self) -> Path:
+        return self.extract_dir / "text.sqlite"
+
+    @property
+    def tasks_dir(self) -> Path:
+        return self.root / "tasks"
+
+    @property
+    def tasks_db_path(self) -> Path:
+        return self.tasks_dir / "tasks.sqlite"
 
     def resolve_media_path(self, stored_path: str | Path) -> Path:
         """Resolve a media path stored in the DB.
@@ -241,10 +267,15 @@ class Config:
     web: WebConfig
     chats: ChatsConfig
     session_db_name: str = "wparchive_neonize.db"
+    # IANA name of the local timezone used for date-only filters and the
+    # *_local timestamp fields; archive storage itself always stays UTC.
+    timezone: str = "Europe/Istanbul"
     disk_warn_pct: int = 90
     mcp: McpConfig = field(default_factory=McpConfig)
     api: ApiConfig = field(default_factory=ApiConfig)
     semantic: SemanticConfig = field(default_factory=SemanticConfig)
+    extract: ExtractConfig = field(default_factory=ExtractConfig)
+    tasks: TaskConfig = field(default_factory=TaskConfig)
 
     @property
     def session_db_path(self) -> Path:
@@ -331,6 +362,8 @@ def load_config(path: str | Path | None = None) -> Config:
     api = ApiConfig(
         token=env_token or str(_nested(data, "api", "token", DEFAULTS["api_token"])).strip()
     )
+    env_tz = os.environ.get("WPARCHIVE_TIMEZONE", "").strip()
+    timezone = env_tz or str(_top_level(data, "timezone", DEFAULTS["timezone"])).strip()
     semantic = SemanticConfig(
         enabled=bool(_nested(data, "semantic", "enabled", DEFAULTS["semantic_enabled"])),
         model=str(_nested(data, "semantic", "model", DEFAULTS["semantic_model"])),
@@ -360,6 +393,19 @@ def load_config(path: str | Path | None = None) -> Config:
             data, "semantic", "query_instruction", DEFAULTS["semantic_query_instruction"]
         )),
     )
+    default_extract = ExtractConfig(
+        whisper_model="~/.local/share/wparchive/models/ggml-base-q5_1.bin"
+    )
+    extract = ExtractConfig.from_mapping(data, base=default_extract)
+    tasks_section = data.get("tasks") if isinstance(data.get("tasks"), dict) else {}
+    tasks = TaskConfig(
+        timezone=str(tasks_section.get("timezone", timezone or DEFAULTS["timezone"])),
+        min_confidence=float(tasks_section.get("min_confidence", DEFAULTS["tasks_min_confidence"])),
+        max_title_chars=int(tasks_section.get("max_title_chars", 120)),
+        lookback_days=(int(tasks_section["lookback_days"]) if tasks_section.get("lookback_days") is not None else None),
+        include_deleted=bool(tasks_section.get("include_deleted", DEFAULTS["tasks_include_deleted"])),
+        default_hour=int(tasks_section.get("default_hour", 9)),
+    )
     return Config(
         storage=storage,
         media=media,
@@ -368,7 +414,10 @@ def load_config(path: str | Path | None = None) -> Config:
         mcp=mcp,
         api=api,
         semantic=semantic,
+        extract=extract,
+        tasks=tasks,
         session_db_name=str(_top_level(data, "session_db_name", DEFAULTS["session_db_name"])),
+        timezone=timezone or DEFAULTS["timezone"],
         disk_warn_pct=int(_top_level(data, "disk_warn_pct", DEFAULTS["disk_warn_pct"])),
     )
 
@@ -384,6 +433,8 @@ def ensure_dirs(cfg: Config) -> None:
         cfg.storage.session_dir,
         cfg.storage.tmp_dir,
         cfg.storage.semantic_dir,
+        cfg.storage.extract_dir,
+        cfg.storage.tasks_dir,
     ):
         sub.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:  # existing dirs may be wider than intended

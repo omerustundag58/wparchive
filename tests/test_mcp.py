@@ -12,6 +12,7 @@ from wparchive.mcp_server import create_mcp_server
 EXPECTED_TOOLS = {
     "wparchive_search_messages",
     "wparchive_semantic_search",
+    "wparchive_hybrid_search",
     "wparchive_recent_messages",
     "wparchive_list_chats",
     "wparchive_get_chat_messages",
@@ -20,6 +21,12 @@ EXPECTED_TOOLS = {
     "wparchive_get_media",
     "wparchive_list_senders",
     "wparchive_stats",
+    "wparchive_search_media_text",
+    "wparchive_extraction_status",
+    "wparchive_list_tasks",
+    "wparchive_upcoming_tasks",
+    "wparchive_due_tasks",
+    "wparchive_task_stats",
 }
 
 
@@ -82,7 +89,7 @@ def test_mcp_lists_only_readonly_tools(cfg, store):
     server = create_mcp_server(store, cfg)
     tools = asyncio.run(server.list_tools())
     assert {t.name for t in tools} == EXPECTED_TOOLS
-    assert len(tools) == 10
+    assert len(tools) == 17
     for t in tools:
         assert t.annotations is not None
         assert t.annotations.read_only_hint is True

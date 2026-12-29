@@ -2,6 +2,7 @@
 # Top-level keys must stay before the first [section] header.
 session_db_name = "wparchive_neonize.db"   # Neonize session db inside <root>/session
 disk_warn_pct = 90                         # warn at this filesystem usage (%)
+timezone = "Europe/Istanbul"                # local day bounds + *_local fields; storage stays UTC
 
 # Storage root — never hard-coded in source; everything is derived from here.
 [storage]
@@ -67,6 +68,31 @@ batch_size = 32
 threads = 8
 timeout = 120.0
 min_score = 0.65                        # default cosine threshold for semantic search
+
+
+[extract]
+# Local OCR / PDF text / Whisper transcription (sidecar: <root>/extract/text.sqlite)
+enabled = true
+ocr_langs = "tur+eng"
+tesseract = "tesseract"
+pdftotext = "pdftotext"
+pdftoppm = "pdftoppm"
+ffmpeg = "ffmpeg"
+whisper_cli = "whisper-cli"
+whisper_model = "~/.local/share/wparchive/models/ggml-base-q5_1.bin"
+whisper_lang = "tr"
+max_chars = 20000
+timeout = 300.0
+max_pdf_pages = 10
+pdf_min_chars = 20
+
+[tasks]
+# Rule-based task extraction (sidecar: <root>/tasks/tasks.sqlite)
+timezone = "Europe/Istanbul"
+min_confidence = 0.35
+max_title_chars = 120
+include_deleted = false
+default_hour = 9
 
 [chats]
 # Empty include = archive ALL chats. Examples:

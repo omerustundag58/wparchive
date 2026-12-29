@@ -37,6 +37,12 @@ DirKind = Annotated[
     Field(description="Chat kind filter: group, dm, channel, status or other."),
 ]
 
+_DATE_BOUND_DESC = (
+    "%s bound: YYYY-MM-DD means that local calendar day in the archive's "
+    "configured timezone (default Europe/Istanbul); full ISO timestamps with "
+    "offset or Z are honored exactly; naive ISO timestamps use the local timezone."
+)
+
 
 class MessageOut(BaseModel):
     model_config = {"extra": "allow"}
@@ -46,15 +52,36 @@ class MessageOut(BaseModel):
     msg_id: str | None = None
     sender_jid: str | None = None
     sender_name: str | None = None
-    sent_at: str | None = None
-    received_at: str | None = None
+    sent_at: str | None = Field(
+        default=None, description="UTC ISO-8601 timestamp (archive storage is UTC)."
+    )
+    sent_at_local: str | None = Field(
+        default=None,
+        description=(
+            "sent_at rendered in the archive's configured local timezone "
+            "(default Europe/Istanbul), ISO-8601 with offset."
+        ),
+    )
+    received_at: str | None = Field(
+        default=None, description="UTC ISO-8601 timestamp."
+    )
+    received_at_local: str | None = Field(
+        default=None,
+        description="received_at in the archive's configured local timezone.",
+    )
     kind: str | None = None
     text: str | None = None
     caption: str | None = None
     media_sha256: str | None = None
     quoted_msg_id: str | None = None
     is_deleted: int | None = None
-    deleted_at: str | None = None
+    deleted_at: str | None = Field(
+        default=None, description="UTC ISO-8601 deletion timestamp."
+    )
+    deleted_at_local: str | None = Field(
+        default=None,
+        description="deleted_at in the archive's configured local timezone.",
+    )
     deleted_by: str | None = None
     deletion_note: str | None = None
     chat_jid: str | None = None
@@ -93,6 +120,48 @@ class SemanticSearchResponse(BaseModel):
     count: int
     total: int
     results: list[SemanticMessageOut]
+
+
+class HybridMessageOut(MessageOut):
+    hybrid_score: float = Field(
+        description="Reciprocal Rank Fusion score (k=60); higher is better."
+    )
+    fts_rank: int | None = Field(
+        default=None, description="1-based rank in the full-text (FTS5) candidate list."
+    )
+    semantic_rank: int | None = Field(
+        default=None, description="1-based rank in the semantic candidate list."
+    )
+    semantic_score: float | None = Field(
+        default=None, description="Cosine similarity to the query; null when the message is full-text-only."
+    )
+
+
+class HybridSearchResponse(BaseModel):
+    query: str
+    mode: str = "hybrid"
+    semantic_available: bool = Field(
+        description="False when the semantic index was unavailable and only full-text ranking was used."
+    )
+    semantic_error: str | None = Field(
+        default=None, description="Reason the semantic list was unavailable (null when available)."
+    )
+    model: str
+    dimensions: int
+    indexed_messages: int
+    indexed_at: str | None = None
+    fts_candidates: int
+    semantic_candidates: int
+    page: int
+    page_size: int
+    count: int
+    total: int = Field(
+        description="Size of the deduplicated merged candidate pool (approximate when candidate-limited)."
+    )
+    total_approximate: bool = Field(
+        description="True when the candidate pool cap may have truncated the result total."
+    )
+    results: list[HybridMessageOut]
 
 
 class ChatOut(BaseModel):
@@ -178,17 +247,77 @@ class StatsResponse(BaseModel):
     semantic: dict[str, Any] | None = None
 
 
+class MediaTextResponse(BaseModel):
+    model_config = {"extra": "allow"}
+    query: str
+    mode: str = "media_text"
+    built: bool = True
+    page: int
+    page_size: int
+    count: int
+    total: int
+    results: list[dict[str, Any]]
+
+
+class ExtractionStatusResponse(BaseModel):
+    model_config = {"extra": "allow"}
+    path: str
+    built: bool
+    count: int
+    ok: int
+    empty: int
+    error: int
+    skipped: int
+    total_chars: int
+    by_kind: dict[str, Any]
+    updated_at: str | None = None
+
+
+class TaskOut(BaseModel):
+    model_config = {"extra": "allow"}
+    id: int
+    title: str
+    status: str | None = None
+    due_date: str | None = None
+    due_at: str | None = None
+    all_day: int | None = None
+    source_chat_id: int | None = None
+    source_msg_id: str | None = None
+
+
+class TaskListResponse(BaseModel):
+    model_config = {"extra": "allow"}
+    count: int
+    tasks: list[TaskOut]
+    built: bool | None = None
+
+
+class TaskSinceResponse(BaseModel):
+    model_config = {"extra": "allow"}
+    count: int
+    tasks: list[TaskOut]
+    days: int | None = None
+    window_minutes: int | None = None
+
+
 def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
     service = ArchiveService(store, cfg)
     mcp = MCPServer(
         "wparchive",
         instructions=(
             "Local, read-only archive of a personal WhatsApp account. Use the "
-            "wparchive_* tools to search messages full-text (FTS5) or "
-            "semantically (local embeddings, for meaning/synonyms), browse "
-            "chats, fetch a message together with its surrounding conversation "
-            "context, fetch media metadata and inspect archive statistics. "
-            "All tools are read-only; no message can be sent."
+            "wparchive_* tools to search messages full-text (FTS5), "
+            "semantically (local embeddings, for meaning/synonyms) or hybrid "
+            "(both merged with Reciprocal Rank Fusion), browse chats, fetch a "
+            "message together with its surrounding conversation context, "
+            "fetch media metadata and inspect archive statistics. All tools "
+            "are read-only; no message can be sent. Timestamps: stored "
+            "timestamps (sent_at, received_at, deleted_at) are UTC; the "
+            "matching *_local fields show the same instant in the archive's "
+            "configured local timezone (default Europe/Istanbul). Date-only "
+            "filter bounds (YYYY-MM-DD) mean that local calendar day in the "
+            "configured timezone; full ISO timestamps (with offset or Z) are "
+            "honored exactly."
         ),
         version="1.0.0",
         log_level="WARNING",
@@ -200,16 +329,17 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         description=(
             "Full-text search archived WhatsApp messages (FTS5, newest/best match "
             "first). Supports chat id or jid, sender jid/name, ISO dates "
-            "(YYYY-MM-DD or full ISO), deleted-only/non-deleted filters and chat "
-            "kind. Returns paginated results plus total match count."
+            "(YYYY-MM-DD = local calendar day in the archive timezone, or full "
+            "ISO timestamps), deleted-only/non-deleted filters and chat kind. "
+            "Returns paginated results plus total match count."
         ),
     )
     def wparchive_search_messages(
         q: Annotated[str | None, Field(description="Search words (FTS5). Empty lists all messages.")] = None,
         chat: Annotated[str | int | None, Field(description="Chat id (int) or full jid string.")] = None,
         sender: Annotated[str | None, Field(description="Sender jid or sender name substring.")] = None,
-        date_from: Annotated[str | None, Field(description="Start date: YYYY-MM-DD or ISO timestamp.")] = None,
-        date_to: Annotated[str | None, Field(description="End date: YYYY-MM-DD or ISO timestamp.")] = None,
+        date_from: Annotated[str | None, Field(description=_DATE_BOUND_DESC % "Start")] = None,
+        date_to: Annotated[str | None, Field(description=_DATE_BOUND_DESC % "End")] = None,
         deleted: Annotated[bool | None, Field(description="true only deleted originals, false only non-deleted, omit for all.")] = None,
         kind: DirKind = None,
         msg_kind: Annotated[MessageKind | None, Field(description="Message kind: text, audio (voice), document, media (image+video+sticker), image, video, sticker, reaction, poll, location, contact or other.")] = None,
@@ -218,11 +348,14 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         page_size: Annotated[int, Field(ge=1, le=200, description="Results per page (max 200).")] = 50,
     ) -> SearchResponse:
         """Search archived messages with filters and pagination."""
-        return SearchResponse(**service.search(
-            q=q, chat=chat, sender=sender, date_from=date_from, date_to=date_to,
-            deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
-            page=page, page_size=page_size,
-        ))
+        try:
+            return SearchResponse(**service.search(
+                q=q, chat=chat, sender=sender, date_from=date_from, date_to=date_to,
+                deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
+                page=page, page_size=page_size,
+            ))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
 
     @mcp.tool(
         name="wparchive_semantic_search",
@@ -241,8 +374,8 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         q: Annotated[str, Field(min_length=1, description="Natural-language query (meaning/intent, not just keywords).")],
         chat: Annotated[str | int | None, Field(description="Chat id (int) or full jid string.")] = None,
         sender: Annotated[str | None, Field(description="Sender jid or sender name substring.")] = None,
-        date_from: Annotated[str | None, Field(description="Start date: YYYY-MM-DD or ISO timestamp.")] = None,
-        date_to: Annotated[str | None, Field(description="End date: YYYY-MM-DD or ISO timestamp.")] = None,
+        date_from: Annotated[str | None, Field(description=_DATE_BOUND_DESC % "Start")] = None,
+        date_to: Annotated[str | None, Field(description=_DATE_BOUND_DESC % "End")] = None,
         deleted: Annotated[bool | None, Field(description="true only deleted originals, false only non-deleted, omit for all.")] = None,
         kind: DirKind = None,
         msg_kind: Annotated[MessageKind | None, Field(description="Message kind filter.")] = None,
@@ -259,6 +392,44 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
                 page=page, page_size=page_size, min_score=min_score,
             ))
         except (SemanticUnavailable, LookupError, ValueError) as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        name="wparchive_hybrid_search",
+        annotations=READ_ONLY,
+        description=(
+            "Hybrid search over archived WhatsApp messages: full-text (FTS5 bm25) "
+            "and semantic (local embedding) rankings merged with Reciprocal Rank "
+            "Fusion, so both exact word matches and meaning matches surface in "
+            "one list. Same filters as wparchive_search_messages; date-only "
+            "bounds (YYYY-MM-DD) mean the local calendar day in the archive "
+            "timezone, full ISO timestamps are honored exactly. When the "
+            "semantic index is unavailable the tool degrades gracefully to "
+            "full-text-only ranking with semantic_available=false."
+        ),
+    )
+    def wparchive_hybrid_search(
+        q: Annotated[str, Field(min_length=1, description="Search words and/or natural-language query.")],
+        chat: Annotated[str | int | None, Field(description="Chat id (int) or full jid string.")] = None,
+        sender: Annotated[str | None, Field(description="Sender jid or sender name substring.")] = None,
+        date_from: Annotated[str | None, Field(description=_DATE_BOUND_DESC % "Start")] = None,
+        date_to: Annotated[str | None, Field(description=_DATE_BOUND_DESC % "End")] = None,
+        deleted: Annotated[bool | None, Field(description="true only deleted originals, false only non-deleted, omit for all.")] = None,
+        kind: DirKind = None,
+        msg_kind: Annotated[MessageKind | None, Field(description="Message kind filter.")] = None,
+        has_media: Annotated[bool | None, Field(description="true only messages with an archived media record, false only without, omit for all.")] = None,
+        min_score: Annotated[float | None, Field(description="Minimum cosine similarity for the semantic candidate list (omit for config default).")] = None,
+        page: Annotated[int, Field(ge=1, description="1-based page number.")] = 1,
+        page_size: Annotated[int, Field(ge=1, le=200, description="Results per page (max 200).")] = 50,
+    ) -> HybridSearchResponse:
+        """Search archived messages with FTS5 + semantic ranking fused (RRF)."""
+        try:
+            return HybridSearchResponse(**service.hybrid_search(
+                q=q, chat=chat, sender=sender, date_from=date_from, date_to=date_to,
+                deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
+                page=page, page_size=page_size, min_score=min_score,
+            ))
+        except (SemanticUnavailable, ValueError, LookupError) as exc:
             raise ToolError(str(exc)) from exc
 
     @mcp.tool(
@@ -396,6 +567,92 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
     def wparchive_stats() -> StatsResponse:
         """Return archive health and size statistics."""
         return StatsResponse(**service.stats())
+
+
+    @mcp.tool(
+        name="wparchive_search_media_text",
+        annotations=READ_ONLY,
+        description=(
+            "Full-text search over locally extracted media content: OCR text from "
+            "images, text from PDF documents and transcripts of voice/audio messages "
+            "(sidecar extract index). Returns matching extraction rows plus the "
+            "archive messages attached to each media file. Case-insensitive substring "
+            "match; read-only."
+        ),
+    )
+    def wparchive_search_media_text(
+        q: Annotated[str, Field(min_length=1, description="Words/phrase to find in OCR, PDF or transcript text.")],
+        page: Annotated[int, Field(ge=1, description="1-based page number.")] = 1,
+        page_size: Annotated[int, Field(ge=1, le=200, description="Results per page (max 200).")] = 50,
+    ) -> MediaTextResponse:
+        """Search OCR/PDF/transcript text extracted from archived media."""
+        try:
+            return MediaTextResponse(**service.search_media_text(q, page=page, page_size=page_size))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        name="wparchive_extraction_status",
+        annotations=READ_ONLY,
+        description="Status of the local OCR/PDF/audio-transcription sidecar index (counts by status/kind, total chars).",
+    )
+    def wparchive_extraction_status() -> ExtractionStatusResponse:
+        """Return extraction index status."""
+        return ExtractionStatusResponse(**service.extraction_status())
+
+    @mcp.tool(
+        name="wparchive_list_tasks",
+        annotations=READ_ONLY,
+        description=(
+            "List tasks extracted from archive messages (and manually added tasks) "
+            "from the sidecar task store. Filter by status (pending/done/dismissed, "
+            "omit status for all) and substring search."
+        ),
+    )
+    def wparchive_list_tasks(
+        status: Annotated[Literal["pending", "done", "dismissed"] | None, Field(description="Task status filter; omit for all statuses.")] = "pending",
+        search: Annotated[str | None, Field(description="Optional text search in task title/details.")] = None,
+        limit: Annotated[int, Field(ge=1, le=1000, description="Maximum tasks to return.")] = 100,
+        offset: Annotated[int, Field(ge=0, description="Pagination offset.")] = 0,
+    ) -> TaskListResponse:
+        """List extracted/manual tasks with optional filters."""
+        try:
+            return TaskListResponse(**service.list_tasks(status=status, search=search, limit=limit, offset=offset))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from exc
+
+    @mcp.tool(
+        name="wparchive_upcoming_tasks",
+        annotations=READ_ONLY,
+        description="Pending tasks due within the next N days (optionally including overdue/undated tasks).",
+    )
+    def wparchive_upcoming_tasks(
+        days: Annotated[int, Field(ge=1, le=365, description="Look-ahead window in days.")] = 7,
+        include_overdue: Annotated[bool, Field(description="Include pending tasks whose due date already passed.")] = True,
+        include_undated: Annotated[bool, Field(description="Include pending tasks with no due date/time.")] = False,
+    ) -> TaskSinceResponse:
+        """Return upcoming pending tasks."""
+        return TaskSinceResponse(**service.upcoming_tasks(days=days, include_overdue=include_overdue, include_undated=include_undated))
+
+    @mcp.tool(
+        name="wparchive_due_tasks",
+        annotations=READ_ONLY,
+        description="Pending tasks whose reminder window includes the current time (window in minutes ahead, 7 days overdue).",
+    )
+    def wparchive_due_tasks(
+        window_minutes: Annotated[int, Field(ge=1, le=1440, description="Minutes ahead to include as due now.")] = 60,
+    ) -> TaskSinceResponse:
+        """Return tasks currently due for a reminder."""
+        return TaskSinceResponse(**service.due_tasks(window_minutes=window_minutes))
+
+    @mcp.tool(
+        name="wparchive_task_stats",
+        annotations=READ_ONLY,
+        description="Task store statistics: counts by status, overdue pending count and last extraction time.",
+    )
+    def wparchive_task_stats() -> dict[str, Any]:
+        """Return task store statistics."""
+        return service.task_stats()
 
     # Kept so run_mcp() can close a lazily started embedding server on exit.
     try:

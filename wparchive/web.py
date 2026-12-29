@@ -2,17 +2,21 @@
 
 HTML pages
 - GET /                full UI: chat sidebar + search (q, chat, sender, from, to, deleted,
-                       mode=semantic) with pagination; no query -> recent messages
+                       mode=semantic|hybrid) with pagination; no query -> recent messages
 - GET /view/{chat_id}  chat bubble view (WhatsApp-like), ?page=
 
 JSON API
-- GET /search          q, chat, sender, from, to, deleted, page
+- GET /search          q, chat, sender, from, to, deleted, mode (semantic|hybrid), min_score, page
 - GET /chats           chat list
 - GET /chat/{id}       chat page (JSON): ?page=&page_size=
 - GET /media/{sha256}  serves an archived media file (path comes from the
                        database only; the sha must be hex64, so path
                        traversal is impossible)
 - GET /health
+
+Times: stored timestamps are UTC; the UI renders them in the archive's
+configured local timezone (config `timezone`, default Europe/Istanbul) and
+JSON responses carry both the UTC field and the matching *_local field.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from .auth import TokenAuthMiddleware, validate_api_binding
 from .config import Config
 from .normalize import mask_jid
 from .semantic import SemanticUnavailable
-from .service import ArchiveService
+from .service import ArchiveService, normalize_date_bound, to_local_iso
 from .store import Store
 
 log = logging.getLogger("wparchive.web")
@@ -51,12 +55,14 @@ def _esc(value) -> str:
     return html.escape(str(value if value is not None else ""), quote=True)
 
 
-def _date_range_from_to(date_from: str | None, date_to: str | None) -> tuple[str | None, str | None]:
-    if date_from and len(date_from) == 10:
-        date_from = f"{date_from}T00:00:00+00:00"
-    if date_to and len(date_to) == 10:
-        date_to = f"{date_to}T23:59:59+00:00"
-    return date_from, date_to
+def _date_range_from_to(
+    date_from: str | None, date_to: str | None, tz=None,
+) -> tuple[str | None, str | None]:
+    """Normalize the UI 'from'/'to' bounds: date-only = local calendar day."""
+    return (
+        normalize_date_bound(date_from, tz, end=False),
+        normalize_date_bound(date_to, tz, end=True),
+    )
 
 
 def _qs(**params) -> str:
@@ -64,29 +70,37 @@ def _qs(**params) -> str:
     return urlencode(clean)
 
 
-def _fmt_when(ts: str | None) -> str:
+def _fmt_when(ts: str | None, tz=None) -> str:
     if not ts:
         return "?"
+    if tz is not None:
+        ts = to_local_iso(ts, tz) or ts
     return (ts or "")[:19].replace("T", " ")
 
 
-def _fmt_day(ts: str | None) -> str:
+def _fmt_day(ts: str | None, tz=None) -> str:
     if not ts or len(ts) < 10:
         return "?"
     try:
+        if tz is not None:
+            ts = to_local_iso(ts, tz) or ts
         d = datetime.fromisoformat(ts[:19])
         return d.strftime("%d.%m.%Y %A")
     except ValueError:
         return ts[:10]
 
 
-def _row_json(row, storage_root: Path) -> dict:
+def _row_json(row, storage_root: Path, tz=None) -> dict:
     data = dict(row)
     sha = data.get("media_sha256")
     if sha:
         data["media_url"] = f"/media/{sha}"
     data.pop("media_path", None)
     data.pop("raw_json", None)
+    if tz is not None:
+        for field_name in ("sent_at", "received_at", "deleted_at"):
+            if field_name in data:
+                data[f"{field_name}_local"] = to_local_iso(data.get(field_name), tz)
     return data
 
 
@@ -222,7 +236,7 @@ def _kind_label(kind: str) -> str:
 
 
 def _chat_sidebar(store: Store, active_chat: int | None = None,
-                  tab: str = "", q: str = "") -> str:
+                  tab: str = "", q: str = "", tz=None) -> str:
     chats = store.list_chats(kind=tab or None)
     parts = ['<div class="chats">']
     # Tabs: filter by kind
@@ -239,7 +253,7 @@ def _chat_sidebar(store: Store, active_chat: int | None = None,
         parts.append('<div class="empty" style="margin:20px 8px;font-size:.85rem">Bu sekmede sohbet yok.</div>')
     for c in chats:
         name = c["name"] or c["jid"]
-        last = _fmt_when((c["last_at"] or ""))
+        last = _fmt_when(c["last_at"], tz)
         n = c["n_messages"] or 0
         kind_icon = {"group": "👥", "dm": "👤", "status": "📢", "channel": "📢"}.get(c["kind"], "💬")
         active = " active" if active_chat == c["id"] else ""
@@ -293,7 +307,7 @@ def _filters_form(q: str, chat: str, sender: str, date_from: str, date_to: str,
     )
     mode_sel = "".join(
         f'<option value="{v}"{" selected" if (mode or "") == v else ""}>{label}</option>'
-        for v, label in (("", "tam metin"), ("semantic", "🧠 anlamsal"))
+        for v, label in (("", "tam metin"), ("semantic", "🧠 anlamsal"), ("hybrid", "🔀 hibrit"))
     )
     return f"""
 <form class="filters" method="get" action="/">
@@ -309,13 +323,14 @@ def _filters_form(q: str, chat: str, sender: str, date_from: str, date_to: str,
  <select name="deleted">{deleted_sel}</select>
  <button type="submit">Ara</button>
 </form>
-<div class="hint">İpucu: mesaj türü, sohbet türü, gönderen/kişi, tarih, silinme ve arşivde medya dosyası olup olmadığına göre filtreleyin. 🧠 anlamsal modda kelime eşleşmesi değil anlam aranır.</div>
+<div class="hint">İpucu: mesaj türü, sohbet türü, gönderen/kişi, tarih, silinme ve arşivde medya dosyası olup olmadığına göre filtreleyin. 🧠 anlamsal modda kelime eşleşmesi değil anlam aranır; 🔀 hibrit mod tam metin ile anlamsal sıralamayı birleştirir. Tarihler yerel saat dilimindeki gün olarak yorumlanır.</div>
 """
 
 
-def _result_item(row, score: float | None = None) -> str:
+def _result_item(row, score: float | None = None, tz=None,
+                 badge: str = "benzerlik") -> str:
     sender = _sender_label(row)
-    when = _fmt_when(row["sent_at"])
+    when = _fmt_when(row["sent_at"], tz)
     chat = row["chat_name"] or row["chat_jid"]
     body = row["text"] or ""
     caption = row["caption"] or ""
@@ -325,7 +340,7 @@ def _result_item(row, score: float | None = None) -> str:
         body = caption
     deleted_tag = ""
     if row["is_deleted"]:
-        deleted_tag = f'<span class="badge del">SİLİNDİ {_fmt_when(row["deleted_at"])}</span>'
+        deleted_tag = f'<span class="badge del">SİLİNDİ {_fmt_when(row["deleted_at"], tz)}</span>'
     media_html = _media_preview(row)
     cap_html = f'<div class="cap">{_esc(caption)}</div>' if caption and body != caption else ""
     return (
@@ -334,7 +349,7 @@ def _result_item(row, score: float | None = None) -> str:
         f'<a class="chatlnk" href="/view/{row["chat_id"]}">{_esc(chat)}</a>'
         f'<span>{_esc(when)}</span>'
         f'<span class="badge kind">{_esc(row["kind"])}</span>{deleted_tag}'
-        + (f'<span class="badge kind">benzerlik {score:.2f}</span>' if score is not None else "")
+        + (f'<span class="badge kind">{_esc(badge)} {score:.2f}</span>' if score is not None else "")
         + f'</div>'
         f'<div class="body">{_esc(body)}</div>{cap_html}{media_html}</div>'
     )
@@ -376,12 +391,13 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         tab: str = Query("", pattern="^(group|dm|channel|status|other)?$"),
         msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
         has_media: str = Query("", pattern="^(yes|no)?$"),
-        mode: str = Query("", pattern="^(semantic)?$"),
+        mode: str = Query("", pattern="^(semantic|hybrid)?$"),
         page: int = Query(1, ge=1),
     ):
         deleted_flag = {"1": True, "0": False, "": None}[deleted]
         has_media_flag = {"yes": True, "no": False, "": None}[has_media]
-        f, t = _date_range_from_to(from_ or None, to or None)
+        tz = service.tz
+        f, t = _date_range_from_to(from_ or None, to or None, tz)
         chats = store.list_chats()
         chats_tab = store.list_chats(kind=tab or None)
         senders = store.list_senders()
@@ -403,13 +419,39 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
                                 "msg_kind": msg_kind, "has_media": has_media,
                                 "mode": mode}, page, pages)
                 items = "".join(
-                    _result_item(r, r.get("score")) for r in data["results"]
+                    _result_item(r, r.get("score"), tz=tz) for r in data["results"]
                 ) or '<div class="empty">Anlamsal olarak eşleşen mesaj yok.</div>'
                 body = (f'<div class="count">🧠 {total} anlamsal sonuç · '
                         f'sayfa {page}/{pages} · {_esc(data["model"])}</div>'
                         + items + pager)
             except (SemanticUnavailable, ValueError) as exc:
                 body = (f'<div class="empty">Anlamsal arama kullanılamıyor: '
+                        f'{_esc(str(exc))}</div>')
+        elif has_filter and mode == "hybrid":
+            try:
+                data = service.hybrid_search(
+                    q=q or "", chat=chat or None, sender=sender or None,
+                    date_from=f, date_to=t, deleted=deleted_flag,
+                    kind=tab or None, msg_kind=msg_kind or None,
+                    has_media=has_media_flag, page=page, page_size=PAGE_SIZE,
+                )
+                total = data["total"]
+                pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+                pager = _pager({"q": q, "chat": chat, "sender": sender, "from": from_,
+                                "to": to, "deleted": deleted, "tab": tab,
+                                "msg_kind": msg_kind, "has_media": has_media,
+                                "mode": mode}, page, pages)
+                items = "".join(
+                    _result_item(r, r.get("hybrid_score"), tz=tz, badge="hibrit")
+                    for r in data["results"]
+                ) or '<div class="empty">Sonuç yok.</div>'
+                note = "" if data.get("semantic_available") else \
+                    " · anlamsal indeks yok (tam metin)"
+                body = (f'<div class="count">🔀 {total} hibrit sonuç · '
+                        f'sayfa {page}/{pages} · {_esc(data["model"])}{note}</div>'
+                        + items + pager)
+            except (SemanticUnavailable, ValueError) as exc:
+                body = (f'<div class="empty">Hibrit arama kullanılamıyor: '
                         f'{_esc(str(exc))}</div>')
         elif has_filter:
             rows = store.search(q=q or None, chat=chat or None, sender=sender or None,
@@ -424,12 +466,12 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
             pager = _pager({"q": q, "chat": chat, "sender": sender, "from": from_,
                             "to": to, "deleted": deleted, "tab": tab,
                             "msg_kind": msg_kind, "has_media": has_media}, page, pages)
-            items = "".join(_result_item(r) for r in rows) or '<div class="empty">Sonuç yok.</div>'
+            items = "".join(_result_item(r, tz=tz) for r in rows) or '<div class="empty">Sonuç yok.</div>'
             body = (f'<div class="count">{total} sonuç · sayfa {page}/{pages}</div>'
                     + items + pager)
         else:
             rows = store.recent(PAGE_SIZE, kind=tab or None)
-            items = "".join(_result_item(r) for r in rows) or (
+            items = "".join(_result_item(r, tz=tz) for r in rows) or (
                 '<div class="empty">Henüz mesaj arşivlenmedi.<br>'
                 'WhatsApp’a bağlanıp mesajlar gelmeye başlayınca burada görünecek.</div>')
             tab_label = dict((k, lbl) for k, lbl, _ in _TAB_KINDS).get(tab, "Son mesajlar")
@@ -443,7 +485,7 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         )
         active_chat = int(chat) if str(chat).isdigit() else None
         return _page("Arama", content, active_chat,
-                     _chat_sidebar(store, active_chat, tab=tab))
+                     _chat_sidebar(store, active_chat, tab=tab, tz=tz))
 
     @app.get("/view/{chat_id}", response_class=HTMLResponse)
     def view_chat(
@@ -461,16 +503,18 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
             has_media=has_media_flag,
         )
         name = chat["name"] or chat["jid"]
+        tz = service.tz
         bubbles: list[str] = []
         last_day = None
         for r in rows:
-            day = (r["sent_at"] or "")[:10]
+            local_ts = to_local_iso(r["sent_at"], tz) or r["sent_at"]
+            day = (local_ts or "")[:10]
             if day != last_day:
-                bubbles.append(f'<div class="day">{_esc(_fmt_day(r["sent_at"]))}</div>')
+                bubbles.append(f'<div class="day">{_esc(_fmt_day(r["sent_at"], tz))}</div>')
                 last_day = day
             mine = _is_from_me(r)
             sender = "Sen" if mine else _sender_label(r)
-            when = _fmt_when(r["sent_at"])[11:16]
+            when = _fmt_when(r["sent_at"], tz)[11:16]
             deleted = bool(r["is_deleted"])
             cls = "bubble mine deleted-bubble" if (mine and deleted) else (
                 "bubble deleted-bubble" if deleted else ("bubble mine" if mine else "bubble")
@@ -512,7 +556,8 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
             + more
             + '</div>'
         )
-        return _page(name, body_html, chat_id, _chat_sidebar(store, chat_id))
+        return _page(name, body_html, chat_id,
+                     _chat_sidebar(store, chat_id, tz=service.tz))
 
     @app.get("/search")
     def search(
@@ -525,14 +570,15 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         kind: str = Query("", pattern="^(group|dm|channel|other|status)?$"),
         msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
         has_media: int = Query(-1, ge=-1, le=1),
-        mode: str = Query("", pattern="^(semantic)?$"),
+        mode: str = Query("", pattern="^(semantic|hybrid)?$"),
         min_score: float | None = Query(None),
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
     ):
         deleted_flag = None if deleted < 0 else bool(deleted)
         has_media_flag = None if has_media < 0 else bool(has_media)
-        f, t = _date_range_from_to(from_ or None, to or None)
+        tz = service.tz
+        f, t = _date_range_from_to(from_ or None, to or None, tz)
         if mode == "semantic":
             try:
                 data = service.semantic_search(
@@ -545,7 +591,22 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
             except (SemanticUnavailable, ValueError) as exc:
                 raise HTTPException(400, str(exc)) from exc
             data["results"] = [
-                _row_json(r, cfg.storage.root) for r in data["results"]
+                _row_json(r, cfg.storage.root, tz) for r in data["results"]
+            ]
+            return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
+        if mode == "hybrid":
+            try:
+                data = service.hybrid_search(
+                    q=q or "", chat=chat or None, sender=sender or None,
+                    date_from=f, date_to=t, deleted=deleted_flag,
+                    kind=kind or None, msg_kind=msg_kind or None,
+                    has_media=has_media_flag, page=page, page_size=page_size,
+                    min_score=min_score,
+                )
+            except (SemanticUnavailable, ValueError) as exc:
+                raise HTTPException(400, str(exc)) from exc
+            data["results"] = [
+                _row_json(r, cfg.storage.root, tz) for r in data["results"]
             ]
             return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
         rows = store.search(
@@ -562,7 +623,7 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         )
         return JSONResponse(
             {"page": page, "count": len(rows), "total": total,
-             "results": [_row_json(r, cfg.storage.root) for r in rows]},
+             "results": [_row_json(r, cfg.storage.root, tz) for r in rows]},
             headers=CACHE_HEADERS_NOSTORE,
         )
 
@@ -590,7 +651,7 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         )
         return JSONResponse(
             {"chat": dict(chat), "page": page,
-             "messages": [_row_json(r, cfg.storage.root) for r in rows]}
+             "messages": [_row_json(r, cfg.storage.root, service.tz) for r in rows]}
         )
 
     @app.get("/media/{sha256}")

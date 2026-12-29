@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite FTS5">
   <img src="https://img.shields.io/badge/MCP-read--only-6E56CF" alt="MCP read-only">
   <img src="https://img.shields.io/badge/anlamsal%20arama-yerel%20Qwen3-0EA5E9" alt="Yerel anlamsal arama">
-  <img src="https://img.shields.io/badge/testler-164%20ge%C3%A7ti-brightgreen" alt="164 test geçti">
+  <img src="https://img.shields.io/badge/testler-248%20ge%C3%A7ti-brightgreen" alt="248 test geçti">
   <img src="https://img.shields.io/badge/durum-aktif%20geli%C5%9Ftirme-blue" alt="Aktif geliştirme">
 </p>
 
@@ -51,6 +51,8 @@ salt-okunur sorgu katmanını (`ArchiveService`) kullanır.
 │   ├── mcp_server.py  MCP sunucusu (stdin/stdout veya streamable-http)
 │   ├── export.py      gecelik Markdown dökümleri
 │   ├── web.py         FastAPI arama arayüzü (127.0.0.1:8081)
+│   ├── extract.py     yerel OCR/PDF/Whisper çıkarımı (yan DB: extract/text.sqlite)
+│   ├── tasks.py       kural tabanlı görev çıkarımı + hatırlatma yan DB'si (tasks/tasks.sqlite)
 │   └── __main__.py    CLI: run|web|export|backup|init|search|semantic-index|chats|messages|stats|doctor|mcp|...
 └── tests/             birim + sahte-olay + CLI/MCP testleri
 
@@ -115,6 +117,9 @@ $W search "kedi" [--chat ID|JID] [--sender ...] [--from YYYY-MM-DD]
                     [--with-media any|yes|no] [--semantic] [--min-score F]
                     [--page N] [--page-size N] [--json]
 $W semantic-index [--rebuild] [--batch-size N] [--json] [--quiet]
+$W extract [--limit N] [--force] [--retry-errors] [--sha SHA] [--json] [--quiet]
+$W search-media "kelime" [--page N] [--page-size N] [--json]
+$W tasks extract|list|upcoming|due|add|done|dismiss|stats ...
 $W chats [--kind group|dm|channel|status|other] [--json]
 $W messages CHAT_ID [--type ...] [--with-media any|yes|no]
                     [--page N] [--page-size N] [--json]
@@ -236,6 +241,10 @@ Araçlar:
 
 - `wparchive_search_messages` — FTS5 arama; sohbet türü, mesaj türü (`text/audio/document/media/...`), medya dosyası, gönderen, tarih, silinme filtreleri + sayfalama
 - `wparchive_semantic_search` — yerel embedding ile anlamsal arama (aynı filtreler + `min_score` + `score`); `semantic-index` gerektirir
+- `wparchive_hybrid_search` — FTS5 + semantik sonuçları RRF (k=60) ile birleştirir; semantik indeks yoksa FTS5'e düşer
+- `wparchive_search_media_text` — OCR/PDF/transkript metinlerinde arama (yan DB)
+- `wparchive_extraction_status` — OCR/transkripsiyon indeksi durumu
+- `wparchive_list_tasks`, `wparchive_upcoming_tasks`, `wparchive_due_tasks`, `wparchive_task_stats` — görev/hatırlatma sorguları (salt-okunur)
 - `wparchive_recent_messages` — en yeni mesajlar (sohbet/mesaj türü ve medya filtresiyle)
 - `wparchive_list_chats` — sohbetler + id/jid/kind/mesaj sayısı
 - `wparchive_get_chat_messages` — bir sohbetin mesaj sayfası (mesaj türü/medya filtresiyle)
@@ -466,7 +475,7 @@ etkinleşir.
 cd /home/omer/wparchive && .venv/bin/python -m pytest tests/ -q
 ```
 
-164 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
+248 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
 (bulunan/bulunamayan/mezar taşı kurtarma), toplu transaction/rollback, geçiş
 migration'ı, foto WebP+EXIF-GPS, video 720p (gerçek ffmpeg), ses Opus,
 sticker/belge olduğu gibi, sıkıştırma işe yaramazsa orijinali saklama,
@@ -474,7 +483,7 @@ indirme limiti/pacing/zaman aşımı/kurtarma, history medya ön eleme ve
 batch/revoke sıralaması, yedek katmanlı saklama + gzip, config geriye uyumluluk,
 export Markdown + `[SİLİNDİ]` + `--all`, web uç noktaları + path-traversal,
 CLI JSON/insan çıktısı, çoklu filtreler (mesaj türü/medya/sohbet/gönderen),
-MCP araçları/işaretleri/salt-okunurluk + bağlam aracı, anlamsal indeks
+MCP araçları/işaretleri/salt-okunurluk (17 araç) + bağlam aracı, anlamsal indeks
 (artımlı/rebuild/eski kayıt temizleme, sahte embedding motoru ile sıralama +
 tüm filtreler + sayfalama, indeks yoksa/uyumsuzsa hata), CLI/MCP/web anlamsal
 arama ve `doctor` kontrolleri (sağlıklı arşiv, eksik medya, eski yedek,
@@ -494,7 +503,7 @@ başına tek embedding motoru ve yanlış/doğrulanamayan sunucuyu reddetme.
 - MCP HTTP taşımasında auth yoktur; yalnızca localhost'ta kullanılmalıdır.
 - Anlamsal arama harici `llama-server` + GGUF model gerektirir (varsayılan
   Qwen3-Embedding-0.6B q8_0 ~610 MB); indeks dosyası `semantic/embeddings.sqlite`
-  ana yedeğe dahil değildir ve `semantic-index` ile yeniden üretilebilir.
+  ana yedeğe dahil değildir ve `semantic-index` ile yeniden üretilebilir. OCR/transkript (`extract/text.sqlite`) ve görev (`tasks/tasks.sqlite`) yan DB'leri de yedek dışındadır, yeniden üretilebilir. Zaman dilimi `timezone` ayarı (varsayılan `Europe/Istanbul`); gün filtreleri yerel gündür, MCP yanıtları UTC + `*_local` alanları içerir. `search --hybrid` / `search-media` / `tasks` komutları CLI'da kullanılabilir.
   Yalnızca metni/altyazısı olan mesajlar gömülür; görsel/ses içeriği ayrıca
   çıkarılmaz. Arama sırasında yalnızca filtrelenen adayların vektörleri
   okunur; filtre yoksa tüm indeks vektörleri belleğe alınır.

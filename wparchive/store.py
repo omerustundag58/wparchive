@@ -925,6 +925,23 @@ class Store:
         with self._lock:
             return self._conn.execute(select, sc.params).fetchall()
 
+    def messages_for_media_shas(self, shas: list[str]) -> list[sqlite3.Row]:
+        """Messages attached to the given media sha256 values (newest first)."""
+        values = [str(s) for s in shas if s]
+        if not values:
+            return []
+        marks = ",".join("?" for _ in values)
+        sql = (
+            "SELECT messages.*, chats.jid AS chat_jid, chats.name AS chat_name, "
+            "chats.kind AS chat_kind, media.path AS media_path, media.mime AS media_mime "
+            "FROM messages JOIN chats ON chats.id = messages.chat_id "
+            "LEFT JOIN media ON media.sha256 = messages.media_sha256 "
+            f"WHERE messages.media_sha256 IN ({marks}) "
+            "ORDER BY messages.sent_at DESC, messages.id DESC"
+        )
+        with self._lock:
+            return self._conn.execute(sql, values).fetchall()
+
     # ------------------------------------------------------------------ backup
     def optimize_db(self) -> None:
         """Explicit maintenance (only via `python -m wparchive db-optimize`;

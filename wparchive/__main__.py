@@ -251,7 +251,7 @@ def _has_media_flag(value: str) -> bool | None:
 
 
 def _message_line(row: dict) -> str:
-    when = (row.get("sent_at") or "?")[:19].replace("T", " ")
+    when = (row.get("sent_at_local") or row.get("sent_at") or "?")[:19].replace("T", " ")
     sender = row.get("sender_name") or (
         mask_jid(row.get("sender_jid")) if row.get("sender_jid") else "?"
     )
@@ -264,7 +264,18 @@ def _message_line(row: dict) -> str:
         body = body[:197] + "..."
     flag = " [SILINDI]" if row.get("is_deleted") else ""
     score = ""
-    if row.get("score") is not None:
+    if row.get("hybrid_score") is not None:
+        parts = [f"rrf {float(row['hybrid_score']):.3f}"]
+        if row.get("fts_rank") is not None:
+            parts.append(f"fts #{int(row['fts_rank'])}")
+        if row.get("semantic_rank") is not None:
+            sem = row.get("semantic_score")
+            parts.append(
+                f"anlamsal #{int(row['semantic_rank'])}"
+                + (f" {float(sem):.2f}" if sem is not None else "")
+            )
+        score = f" ({', '.join(parts)})"
+    elif row.get("score") is not None:
         score = f" ({float(row['score']):.3f})"
     return f"{when} [{row.get('kind')}] {chat} / {sender}{flag}{score}: {body}"
 
@@ -278,7 +289,16 @@ def cmd_search(cfg: Config, args) -> int:
     try:
         deleted = None if args.deleted == "any" else bool(int(args.deleted))
         try:
-            if getattr(args, "semantic", False):
+            if getattr(args, "hybrid", False):
+                data = service.hybrid_search(
+                    q=args.q or "", chat=args.chat, sender=args.sender,
+                    date_from=args.date_from, date_to=args.date_to,
+                    deleted=deleted, kind=args.kind, msg_kind=args.msg_kind,
+                    has_media=_has_media_flag(args.with_media),
+                    page=args.page, page_size=args.page_size,
+                    min_score=getattr(args, "min_score", None),
+                )
+            elif getattr(args, "semantic", False):
                 data = service.semantic_search(
                     q=args.q or "", chat=args.chat, sender=args.sender,
                     date_from=args.date_from, date_to=args.date_to,
@@ -301,7 +321,13 @@ def cmd_search(cfg: Config, args) -> int:
         if args.json:
             _print_json(data)
         else:
-            extra = f" · anlamsal ({data['model']})" if data.get("mode") == "semantic" else ""
+            extra = ""
+            if data.get("mode") == "semantic":
+                extra = f" · anlamsal ({data['model']})"
+            elif data.get("mode") == "hybrid":
+                extra = f" · hibrit ({data['model']})"
+                if not data.get("semantic_available", True):
+                    extra += " · anlamsal indeks yok"
             print(f"{data['total']} result(s), page {data['page']} "
                   f"({data['count']} shown){extra}")
             for row in data["results"]:
@@ -351,17 +377,19 @@ def cmd_semantic_index(cfg: Config, args) -> int:
 
 
 def cmd_chats(cfg: Config, args) -> int:
-    from .service import ArchiveService
+    from .service import ArchiveService, to_local_iso
 
     store = _open_store(cfg)
     try:
-        data = ArchiveService(store, cfg).list_chats(kind=args.kind)
+        service = ArchiveService(store, cfg)
+        data = service.list_chats(kind=args.kind)
         if args.json:
             _print_json(data)
         else:
             for c in data["chats"]:
                 name = c.get("name") or mask_jid(c.get("jid"))
-                last = (c.get("last_at") or "?")[:19].replace("T", " ")
+                last = (to_local_iso(c.get("last_at"), service.tz)
+                        or c.get("last_at") or "?")[:19].replace("T", " ")
                 print(f"{c['id']:>4} [{c.get('kind') or '?'}] {c.get('n_messages', 0):>6} "
                       f"{last}  {name}")
         return 0
@@ -460,6 +488,155 @@ def cmd_mcp(cfg: Config, args) -> int:
         store.close()
 
 
+
+def cmd_extract(cfg: Config, args) -> int:
+    from .extract import ExtractionError, extraction_status, run_extraction
+
+    ensure_dirs(cfg)
+    try:
+        stats = run_extraction(
+            main_db_path=cfg.storage.db_path,
+            storage=cfg.storage,
+            extract_db_path=cfg.storage.extract_db_path,
+            config=cfg.extract,
+            limit=args.limit,
+            force=args.force,
+            retry_errors=args.retry_errors,
+            shas=[args.sha] if args.sha else None,
+        )
+    except (ExtractionError, FileNotFoundError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if args.json:
+        _print_json(stats)
+    elif not args.quiet:
+        print(
+            f"extract: processed={stats.get('processed', 0)} ok={stats.get('ok', 0)} "
+            f"empty={stats.get('empty', 0)} errors={stats.get('errors', 0)} "
+            f"skipped={stats.get('skipped', 0)} missing={stats.get('missing', 0)}"
+        )
+        if stats.get("disabled"):
+            print("extract: disabled in config")
+    return 0
+
+
+def cmd_search_media(cfg: Config, args) -> int:
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    try:
+        try:
+            data = ArchiveService(store, cfg).search_media_text(
+                args.q, page=args.page, page_size=args.page_size,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(data)
+        else:
+            print(f"{data['total']} media text result(s), page {data['page']} ({data['count']} shown)")
+            for row in data["results"]:
+                text = " ".join(str(row.get("text") or "").split())
+                print(f"- [{row.get('kind')}] {row['sha256'][:12]} {text[:180]}")
+                for msg in row.get("messages") or []:
+                    print("   " + _message_line(msg))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_tasks(cfg: Config, args) -> int:
+    from .service import ArchiveService
+    from .tasks import (
+        add_task, extract_tasks, render_tasks_text, set_task_status,
+    )
+
+    action = args.tasks_action
+    if action in ("extract", "add", "done", "dismiss"):
+        ensure_dirs(cfg)
+    if action == "extract":
+        try:
+            stats = extract_tasks(
+                main_db_path=cfg.storage.db_path,
+                tasks_db_path=cfg.storage.tasks_db_path,
+                config=cfg.tasks,
+                since_id=args.since,
+                limit=args.limit,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(stats)
+        else:
+            print(
+                f"tasks: scanned={stats['scanned']} candidates={stats['candidates']} "
+                f"inserted={stats['inserted']} duplicates={stats['duplicates_skipped']} "
+                f"cursor={stats['cursor_from']}->{stats['cursor_to']}"
+                + (" (dry-run)" if stats.get("dry_run") else "")
+            )
+        return 0
+    if action == "add":
+        try:
+            task = add_task(
+                cfg.storage.tasks_db_path, args.title, details=args.details,
+                due_date=args.due_date, due_at=args.due_at, all_day=args.all_day,
+                timezone=cfg.tasks.timezone,
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        _print_json(task) if args.json else print(f"task {task['id']}: {task['title']}")
+        return 0
+    if action in ("done", "dismiss"):
+        status = "done" if action == "done" else "dismissed"
+        try:
+            task = set_task_status(cfg.storage.tasks_db_path, args.id, status)
+        except FileNotFoundError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if task is None:
+            print(f"task {args.id} not found", file=sys.stderr)
+            return 1
+        _print_json(task) if args.json else print(f"task {task['id']}: {task['status']}")
+        return 0
+    store = _open_store(cfg)
+    try:
+        svc = ArchiveService(store, cfg)
+        if action == "list":
+            status = None if args.status == "all" else args.status
+            data = svc.list_tasks(status=status, search=args.search, limit=args.limit, offset=args.offset)
+        elif action == "upcoming":
+            data = svc.upcoming_tasks(days=args.days, include_overdue=not args.no_overdue,
+                                      include_undated=args.include_undated)
+        elif action == "due":
+            data = svc.due_tasks(window_minutes=args.window)
+        else:
+            data = svc.task_stats()
+        if args.json:
+            _print_json(data)
+        elif action in ("upcoming", "due"):
+            tasks = data.get("tasks") or []
+            print(render_tasks_text(tasks) if tasks else "no tasks")
+        elif action == "list":
+            tasks = data.get("tasks") or []
+            if not data.get("built"):
+                print("task store not built yet (run: wparchive tasks extract)")
+            elif not tasks:
+                print("no tasks")
+            else:
+                for t in tasks:
+                    print(f"{t['id']:>4} [{t.get('status')}] {t.get('due_date') or t.get('due_at') or '-'}  {t.get('title')}")
+        else:
+            print(f"tasks: pending={data.get('pending', 0)} done={data.get('done', 0)} "
+                  f"dismissed={data.get('dismissed', 0)} overdue={data.get('overdue', 0)}")
+        return 0
+    finally:
+        store.close()
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="wparchive", description="read-only WhatsApp archive")
     parser.add_argument("-c", "--config", default=None, help="path to config.toml")
@@ -497,8 +674,10 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("q", nargs="?", default=None, help="search words")
     p_search.add_argument("--chat", default=None, help="chat id or jid")
     p_search.add_argument("--sender", default=None, help="sender jid or name substring")
-    p_search.add_argument("--from", dest="date_from", default=None, help="start date (YYYY-MM-DD or ISO)")
-    p_search.add_argument("--to", dest="date_to", default=None, help="end date (YYYY-MM-DD or ISO)")
+    p_search.add_argument("--from", dest="date_from", default=None,
+                          help="start date (YYYY-MM-DD = local day, or full ISO)")
+    p_search.add_argument("--to", dest="date_to", default=None,
+                          help="end date (YYYY-MM-DD = local day, or full ISO)")
     p_search.add_argument("--deleted", choices=["any", "0", "1"], default="any",
                           help="filter deleted originals (default any)")
     p_search.add_argument("--kind", choices=["group", "dm", "channel", "status", "other"],
@@ -507,10 +686,13 @@ def main(argv: list[str] | None = None) -> int:
                           default=None, help="message kind filter (media=image+video+sticker)")
     p_search.add_argument("--with-media", dest="with_media", choices=["any", "yes", "no"],
                           default="any", help="filter by whether media file is archived")
-    p_search.add_argument("--semantic", action="store_true",
-                          help="semantic (embedding) search instead of FTS5")
+    mode_group = p_search.add_mutually_exclusive_group()
+    mode_group.add_argument("--semantic", action="store_true",
+                            help="semantic (embedding) search instead of FTS5")
+    mode_group.add_argument("--hybrid", action="store_true",
+                            help="hybrid search: FTS5 + semantic rankings merged (RRF)")
     p_search.add_argument("--min-score", type=float, default=None,
-                          help="minimum cosine similarity for --semantic")
+                          help="minimum cosine similarity for --semantic/--hybrid")
     p_search.add_argument("--page", type=int, default=1, help="page number (default 1)")
     p_search.add_argument("--page-size", type=int, default=50, help="results per page (max 200)")
     p_search.add_argument("--json", action="store_true", help="output JSON")
@@ -540,6 +722,57 @@ def main(argv: list[str] | None = None) -> int:
     p_sem.add_argument("--batch-size", type=int, default=None, help="embedding batch size")
     p_sem.add_argument("--json", action="store_true", help="output JSON")
     p_sem.add_argument("--quiet", action="store_true", help="suppress progress/output (for timers)")
+
+
+    p_ext = sub.add_parser("extract", help="run local OCR/PDF/Whisper extraction into the sidecar index")
+    p_ext.add_argument("--limit", type=int, default=None, help="maximum media rows to process")
+    p_ext.add_argument("--force", action="store_true", help="reprocess already extracted media")
+    p_ext.add_argument("--retry-errors", action="store_true", help="retry failed/skipped rows")
+    p_ext.add_argument("--sha", default=None, help="process only one media sha256")
+    p_ext.add_argument("--json", action="store_true", help="output JSON")
+    p_ext.add_argument("--quiet", action="store_true", help="suppress progress/output")
+
+    p_sm = sub.add_parser("search-media", help="search OCR/PDF/transcript text (read-only)")
+    p_sm.add_argument("q", help="words/phrase to find")
+    p_sm.add_argument("--page", type=int, default=1)
+    p_sm.add_argument("--page-size", type=int, default=50)
+    p_sm.add_argument("--json", action="store_true")
+
+    p_tasks = sub.add_parser("tasks", help="extract tasks and manage reminders")
+    t_sub = p_tasks.add_subparsers(dest="tasks_action", required=True)
+    t_ext = t_sub.add_parser("extract", help="extract tasks from messages")
+    t_ext.add_argument("--limit", type=int, default=None)
+    t_ext.add_argument("--since", type=int, default=None)
+    t_ext.add_argument("--force", action="store_true")
+    t_ext.add_argument("--dry-run", action="store_true", dest="dry_run")
+    t_ext.add_argument("--json", action="store_true")
+    t_list = t_sub.add_parser("list", help="list tasks")
+    t_list.add_argument("--status", choices=["pending", "done", "dismissed", "all"], default="pending")
+    t_list.add_argument("--search", default=None)
+    t_list.add_argument("--limit", type=int, default=100)
+    t_list.add_argument("--offset", type=int, default=0)
+    t_list.add_argument("--json", action="store_true")
+    t_up = t_sub.add_parser("upcoming", help="upcoming pending tasks")
+    t_up.add_argument("--days", type=int, default=7)
+    t_up.add_argument("--no-overdue", action="store_true")
+    t_up.add_argument("--include-undated", action="store_true")
+    t_up.add_argument("--json", action="store_true")
+    t_due = t_sub.add_parser("due", help="tasks currently due for reminder")
+    t_due.add_argument("--window", type=int, default=60)
+    t_due.add_argument("--json", action="store_true")
+    t_add = t_sub.add_parser("add", help="add a manual task/reminder")
+    t_add.add_argument("title")
+    t_add.add_argument("--details", default=None)
+    t_add.add_argument("--due-date", default=None)
+    t_add.add_argument("--due-at", default=None)
+    t_add.add_argument("--all-day", action="store_true", default=None)
+    t_add.add_argument("--json", action="store_true")
+    for act in ("done", "dismiss"):
+        tp = t_sub.add_parser(act, help=f"mark a task {act}")
+        tp.add_argument("id", type=int)
+        tp.add_argument("--json", action="store_true")
+    t_stats = t_sub.add_parser("stats", help="task statistics")
+    t_stats.add_argument("--json", action="store_true")
 
     p_mcp = sub.add_parser("mcp", help="run the read-only MCP server (default: stdio)")
     p_mcp.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio",
@@ -576,6 +809,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_stats(cfg, args)
     if args.cmd == "semantic-index":
         return cmd_semantic_index(cfg, args)
+    if args.cmd == "extract":
+        return cmd_extract(cfg, args)
+    if args.cmd == "search-media":
+        return cmd_search_media(cfg, args)
+    if args.cmd == "tasks":
+        return cmd_tasks(cfg, args)
     if args.cmd == "mcp":
         return cmd_mcp(cfg, args)
     return 2

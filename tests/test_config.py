@@ -81,6 +81,25 @@ def test_semantic_config_section_and_defaults(tmp_path):
     assert cfg2.semantic.min_score == 0.65
 
 
+def test_timezone_config_default_file_and_env(tmp_path, monkeypatch):
+    conf = tmp_path / "config.toml"
+    conf.write_text(
+        '[storage]\nroot = "/tmp/example"\n'
+        'timezone = "Asia/Tokyo"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("WPARCHIVE_TIMEZONE", raising=False)
+    assert load_config(conf).timezone == "Asia/Tokyo"
+
+    # env wins over the file value
+    monkeypatch.setenv("WPARCHIVE_TIMEZONE", "Europe/Berlin")
+    assert load_config(conf).timezone == "Europe/Berlin"
+
+    monkeypatch.delenv("WPARCHIVE_TIMEZONE", raising=False)
+    cfg2 = load_config(tmp_path / "missing.toml")
+    assert cfg2.timezone == "Europe/Istanbul"
+
+
 def test_ensure_dirs_creates_semantic_dir(cfg):
     assert cfg.storage.semantic_dir.is_dir()
     assert (cfg.storage.semantic_dir.stat().st_mode & 0o777) == 0o700
