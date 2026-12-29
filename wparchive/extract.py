@@ -648,9 +648,10 @@ def run_extraction(*, main_db_path: str | Path,
             conn.close()
     stats["elapsed"] = round(time.monotonic() - started, 3)
     log.info(
-        "extraction run: scanned=%(scanned)d processed=%(processed)d ok=%(ok)d "
-        "empty=%(empty)d errors=%(errors)d skipped=%(skipped)d missing=%(missing)d",
-        stats,
+        "extraction run: scanned=%d processed=%d ok=%d empty=%d errors=%d "
+        "skipped=%d missing=%d",
+        stats["scanned"], stats["processed"], stats["ok"], stats["empty"],
+        stats["errors"], stats["skipped"], stats["missing"],
     )
     return stats
 

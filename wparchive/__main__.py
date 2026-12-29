@@ -569,11 +569,14 @@ def cmd_tasks(cfg: Config, args) -> int:
         except (FileNotFoundError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
+        candidates = stats.get("candidates") or []
+        summary = {k: v for k, v in stats.items() if k != "candidates"}
+        summary["candidates_count"] = len(candidates)
         if args.json:
-            _print_json(stats)
+            _print_json(summary)
         else:
             print(
-                f"tasks: scanned={stats['scanned']} candidates={stats['candidates']} "
+                f"tasks: scanned={stats['scanned']} candidates={len(candidates)} "
                 f"inserted={stats['inserted']} duplicates={stats['duplicates_skipped']} "
                 f"cursor={stats['cursor_from']}->{stats['cursor_to']}"
                 + (" (dry-run)" if stats.get("dry_run") else "")
