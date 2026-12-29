@@ -962,3 +962,43 @@ def test_default_config_values():
     assert cfg.max_pdf_pages == 10
     assert cfg.pdf_min_chars == 20
     assert cfg.tessdata_prefix == ""
+
+
+# ---------------------------------------------------------------------------
+# WebP conversion (portable tesseract without WebP decoder)
+# ---------------------------------------------------------------------------
+
+
+def test_webp_image_converted_to_png_before_tesseract(tmp_path, fake_tools):
+    from PIL import Image
+
+    world = make_world(tmp_path, mime="image/webp")
+    # Replace the dummy payload with a real WebP file at the DB-registered path.
+    Image.new("RGB", (40, 20), (255, 255, 255)).save(world.media_path, format="WEBP")
+    assert world.media_path.read_bytes()[:4] == b"RIFF"
+
+    sidecar = extract_db_path(world.root)
+    stats = run(world.main_db, world.root, sidecar, make_cfg(fake_tools, tmp_path))
+    assert stats["processed"] == 1 and stats["ok"] == 1 and stats["errors"] == 0
+
+    tlines = [line for line in fake_tools.lines() if line.startswith("tesseract ")]
+    assert len(tlines) == 1
+    assert str(world.media_path) not in tlines[0]
+    assert tlines[0].split()[1].endswith(".png")
+    assert "stdout -l tur+eng" in tlines[0]
+    row = extracted_text(sidecar, world.sha)
+    assert row["status"] == "ok" and row["engine"] == "tesseract"
+    assert "FAKE OCR TEXT" in row["text"]
+
+
+def test_webp_decode_failure_records_clear_error(tmp_path, fake_tools):
+    world = make_world(tmp_path, mime="image/webp")
+    # RIFF/WEBP magic but invalid bytes: Pillow conversion must fail cleanly.
+    world.media_path.write_bytes(b"RIFF\x10\x00\x00\x00WEBPbroken")
+    sidecar = extract_db_path(world.root)
+    stats = run(world.main_db, world.root, sidecar, make_cfg(fake_tools, tmp_path))
+    assert stats["processed"] == 1 and stats["errors"] == 1
+    row = extracted_text(sidecar, world.sha)
+    assert row["status"] == "error"
+    assert "WebP" in row["error"] or "convert" in row["error"]
+    assert not any(line.startswith("tesseract ") for line in fake_tools.lines())

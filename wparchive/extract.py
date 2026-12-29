@@ -427,9 +427,51 @@ def _clean_text(text: str, cfg: ExtractConfig) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _is_webp(path: Path) -> bool:
+    """True when the file has a RIFF/WEBP header (regardless of extension)."""
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(12)
+    except OSError:
+        return False
+    return len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP"
+
+
+def _webp_to_png(path: Path, dest: Path) -> None:
+    """Convert WebP to PNG for tesseract builds whose leptonica lacks WebP."""
+    try:
+        from PIL import Image
+    except Exception as exc:  # noqa: BLE001 - optional dependency failure
+        raise ExtractionError(f"WebP OCR needs Pillow: {exc}") from exc
+    try:
+        with Image.open(path) as img:
+            if img.mode == "RGBA" or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                canvas = Image.new("RGB", rgba.size, (255, 255, 255))
+                canvas.paste(rgba, mask=rgba.split()[-1])
+                out_img = canvas
+            else:
+                out_img = img.convert("RGB")
+            out_img.save(dest, format="PNG")
+    except Exception as exc:  # noqa: BLE001 - corrupt image
+        raise ExtractionError(f"could not convert WebP for OCR: {exc}") from exc
+
+
 def _extract_image(path: Path, cfg: ExtractConfig, env: dict) -> tuple[str, str, str]:
     """OCR one image file with tesseract; returns (engine, lang, text)."""
     binary = _resolve_binary("tesseract", cfg.tesseract)
+    if _is_webp(path):
+        # The archive stores photos as WebP; some tesseract/leptonica builds
+        # (including the portable MacBook bundle) cannot decode WebP directly.
+        with tempfile.TemporaryDirectory(prefix="wparchive-extract-") as tmp:
+            png = Path(tmp) / "image.png"
+            _webp_to_png(path, png)
+            rc, out, err = _run(
+                [binary, str(png), "stdout", "-l", cfg.ocr_langs], cfg, env
+            )
+            if rc != 0:
+                raise ExtractionError(_exit_error("tesseract", rc, err, out))
+        return "tesseract", cfg.ocr_langs, out
     rc, out, err = _run([binary, str(path), "stdout", "-l", cfg.ocr_langs], cfg, env)
     if rc != 0:
         raise ExtractionError(_exit_error("tesseract", rc, err, out))
