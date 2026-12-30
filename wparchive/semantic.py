@@ -763,6 +763,7 @@ def semantic_rank(
     has_media: bool | None = None,
     min_score: float | None = None,
     engine=None,
+    include_reactions: bool = True,
 ) -> tuple[list[tuple[sqlite3.Row, float]], dict]:
     """Rank messages matching filters by cosine similarity to the query."""
     sem = cfg.semantic
@@ -810,6 +811,7 @@ def semantic_rank(
         rows = store.semantic_candidates(
             chat=chat, sender=sender, date_from=date_from, date_to=date_to,
             deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
+            include_reactions=include_reactions,
         )
         vectors = db.vectors_for_ids([int(r["id"]) for r in rows], sem.model, dims)
     finally:

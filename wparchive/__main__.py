@@ -297,6 +297,8 @@ def cmd_search(cfg: Config, args) -> int:
                     has_media=_has_media_flag(args.with_media),
                     page=args.page, page_size=args.page_size,
                     min_score=getattr(args, "min_score", None),
+                    view=args.view,
+                    include_reactions=args.include_reactions,
                 )
             elif getattr(args, "semantic", False):
                 data = service.semantic_search(
@@ -306,6 +308,8 @@ def cmd_search(cfg: Config, args) -> int:
                     has_media=_has_media_flag(args.with_media),
                     page=args.page, page_size=args.page_size,
                     min_score=getattr(args, "min_score", None),
+                    view=args.view,
+                    include_reactions=args.include_reactions,
                 )
             else:
                 data = service.search(
@@ -314,6 +318,8 @@ def cmd_search(cfg: Config, args) -> int:
                     deleted=deleted, kind=args.kind, msg_kind=args.msg_kind,
                     has_media=_has_media_flag(args.with_media),
                     page=args.page, page_size=args.page_size,
+                    view=args.view,
+                    include_reactions=args.include_reactions,
                 )
         except (SemanticUnavailable, ValueError) as exc:
             print(str(exc), file=sys.stderr)
@@ -407,18 +413,85 @@ def cmd_messages(cfg: Config, args) -> int:
                 args.chat_id, page=args.page, page_size=args.page_size,
                 msg_kind=args.msg_kind,
                 has_media=_has_media_flag(args.with_media),
+                view=args.view,
+                include_reactions=args.include_reactions,
             )
         except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        chat = data["chat"]
+        for row in data["messages"]:
+            # compact rows leave chat fields to the chat header; fill them
+            # so both the JSON and text outputs are self-contained
+            row.setdefault("chat_jid", chat.get("jid"))
+            row.setdefault("chat_name", chat.get("name"))
+            row.setdefault("chat_kind", chat.get("kind"))
+        if args.json:
+            _print_json(data)
+        else:
+            print(f"chat {chat['id']}: {chat.get('name') or mask_jid(chat.get('jid'))}")
+            for row in data["messages"]:
+                print(_message_line(row))
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_digest(cfg: Config, args) -> int:
+    """What's-new digest: one-line summaries since a time or cursor."""
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    try:
+        try:
+            data = ArchiveService(store, cfg).digest(
+                since=args.since, until=args.until,
+                chat=args.chat, chats=args.chats or None,
+                kinds=args.msg_kind, max_chars=args.max_chars,
+                include_reactions=args.include_reactions,
+                since_message_id=args.since_message_id,
+                limit=args.limit,
+            )
+        except (LookupError, ValueError) as exc:
             print(str(exc), file=sys.stderr)
             return 1
         if args.json:
             _print_json(data)
         else:
-            chat = data["chat"]
-            print(f"chat {chat['id']}: {chat.get('name') or mask_jid(chat.get('jid'))}")
-            for row in data["messages"]:
-                row = {"chat_name": chat.get("name"), "chat_jid": chat.get("jid"), **row}
-                print(_message_line(row))
+            scope = ", ".join(
+                c.get("name") or c.get("jid") or str(c.get("id"))
+                for c in data["chats"]
+            ) or "all chats"
+            print(f"digest: {data['total']} message(s) since "
+                  f"{data['since'] or data['since_message_id'] or 'the beginning'} "
+                  f"· {scope}"
+                  + (" (truncated)" if data["truncated"] else ""))
+            for line in data["lines"]:
+                print(line)
+        return 0
+    finally:
+        store.close()
+
+
+def cmd_resolve_chat(cfg: Config, args) -> int:
+    """Fuzzy chat name/jid/id resolution (read-only)."""
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    try:
+        try:
+            data = ArchiveService(store, cfg).resolve_chat(args.query, limit=args.limit)
+        except (LookupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(data)
+        else:
+            for m in data["matches"]:
+                last = (m.get("last_at_local") or m.get("last_at") or "?")[:19]
+                print(f"{m['id']:>4} [{m.get('kind') or '?'}] "
+                      f"{m.get('n_messages', 0):>6} {last.replace('T', ' ')}  "
+                      f"{m.get('display_name')}")
         return 0
     finally:
         store.close()
@@ -686,9 +759,14 @@ def main(argv: list[str] | None = None) -> int:
     p_search.add_argument("--kind", choices=["group", "dm", "channel", "status", "other"],
                           default=None, help="chat kind filter")
     p_search.add_argument("--type", dest="msg_kind", choices=_MSG_KIND_CHOICES,
-                          default=None, help="message kind filter (media=image+video+sticker)")
+                          action="append", default=None,
+                          help="message kind filter, repeatable (media=image+video+sticker)")
     p_search.add_argument("--with-media", dest="with_media", choices=["any", "yes", "no"],
                           default="any", help="filter by whether media file is archived")
+    p_search.add_argument("--view", choices=["compact", "full"], default="full",
+                          help="row detail in --json output (default full)")
+    p_search.add_argument("--include-reactions", action="store_true",
+                          help="include reaction rows (excluded by default)")
     mode_group = p_search.add_mutually_exclusive_group()
     mode_group.add_argument("--semantic", action="store_true",
                             help="semantic (embedding) search instead of FTS5")
@@ -710,10 +788,44 @@ def main(argv: list[str] | None = None) -> int:
     p_messages.add_argument("--page", type=int, default=1, help="page number (1=newest page)")
     p_messages.add_argument("--page-size", type=int, default=50, help="messages per page (max 200)")
     p_messages.add_argument("--type", dest="msg_kind", choices=_MSG_KIND_CHOICES,
-                            default=None, help="message kind filter (media=image+video+sticker)")
+                            action="append", default=None,
+                            help="message kind filter, repeatable (media=image+video+sticker)")
     p_messages.add_argument("--with-media", dest="with_media", choices=["any", "yes", "no"],
                             default="any", help="filter by whether media file is archived")
+    p_messages.add_argument("--view", choices=["compact", "full"], default="full",
+                            help="row detail in --json output (default full)")
+    p_messages.add_argument("--include-reactions", action="store_true",
+                            help="include reaction rows (excluded by default)")
     p_messages.add_argument("--json", action="store_true", help="output JSON")
+
+    p_digest = sub.add_parser(
+        "digest", help="one-line summaries of messages since a time or cursor (read-only)"
+    )
+    p_digest.add_argument("--since", default=None,
+                          help="lower bound (YYYY-MM-DD = local day, or full ISO)")
+    p_digest.add_argument("--until", default=None,
+                          help="upper bound (YYYY-MM-DD = local day, or full ISO)")
+    p_digest.add_argument("--chat", default=None, help="single chat: id, jid or name")
+    p_digest.add_argument("--chats", nargs="*", default=None,
+                          help="several chats (ids, jids or names)")
+    p_digest.add_argument("--type", dest="msg_kind", choices=_MSG_KIND_CHOICES,
+                          action="append", default=None,
+                          help="message kind filter, repeatable")
+    p_digest.add_argument("--max-chars", type=int, default=4000,
+                          help="line budget in characters (default 4000)")
+    p_digest.add_argument("--include-reactions", action="store_true",
+                          help="include reaction rows (excluded by default)")
+    p_digest.add_argument("--since-message-id", default=None,
+                          help="cursor: messages strictly after this msg_id (with --chat)")
+    p_digest.add_argument("--limit", type=int, default=200, help="maximum messages (max 500)")
+    p_digest.add_argument("--json", action="store_true", help="output JSON")
+
+    p_resolve = sub.add_parser(
+        "resolve-chat", help="fuzzy-resolve a chat name/jid/id (read-only)"
+    )
+    p_resolve.add_argument("query", help="chat name (partial/multi-token), jid or id")
+    p_resolve.add_argument("--limit", type=int, default=8, help="maximum matches")
+    p_resolve.add_argument("--json", action="store_true", help="output JSON")
 
     p_stats = sub.add_parser("stats", help="show archive statistics (read-only)")
     p_stats.add_argument("--json", action="store_true", help="output JSON")
@@ -808,6 +920,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_chats(cfg, args)
     if args.cmd == "messages":
         return cmd_messages(cfg, args)
+    if args.cmd == "digest":
+        return cmd_digest(cfg, args)
+    if args.cmd == "resolve-chat":
+        return cmd_resolve_chat(cfg, args)
     if args.cmd == "stats":
         return cmd_stats(cfg, args)
     if args.cmd == "semantic-index":

@@ -17,8 +17,13 @@ EXPECTED_TOOLS = {
     "wparchive_list_chats",
     "wparchive_get_chat_messages",
     "wparchive_get_message",
+    "wparchive_get_messages",
     "wparchive_get_conversation_context",
     "wparchive_get_media",
+    "wparchive_get_media_text",
+    "wparchive_get_media_content",
+    "wparchive_resolve_chat",
+    "wparchive_digest",
     "wparchive_list_senders",
     "wparchive_stats",
     "wparchive_search_media_text",
@@ -89,7 +94,7 @@ def test_mcp_lists_only_readonly_tools(cfg, store):
     server = create_mcp_server(store, cfg)
     tools = asyncio.run(server.list_tools())
     assert {t.name for t in tools} == EXPECTED_TOOLS
-    assert len(tools) == 17
+    assert len(tools) == 22
     for t in tools:
         assert t.annotations is not None
         assert t.annotations.read_only_hint is True
@@ -99,7 +104,10 @@ def test_mcp_lists_only_readonly_tools(cfg, store):
     ctx = {t.name: t for t in tools}["wparchive_get_conversation_context"]
     assert "context" in ctx.description.lower()
     schema = ctx.input_schema
-    assert set(schema["properties"]) == {"chat_id", "msg_id", "before", "after"}
+    assert set(schema["properties"]) == {
+        "chat_id", "msg_id", "before", "after", "view",
+        "include_reactions", "exclude_kinds",
+    }
     assert set(schema["required"]) == {"chat_id", "msg_id"}
 
 
@@ -172,7 +180,10 @@ def test_mcp_conversation_context_order_and_target(cfg, store):
     data = _payload(_call_tool(
         server, "wparchive_get_conversation_context",
         {"chat_id": 1, "msg_id": "c3a", "before": 2, "after": 2}))
-    assert set(data) == {"chat", "chat_id", "msg_id", "before", "after", "count", "messages"}
+    assert set(data) == {
+        "chat", "chat_id", "msg_id", "before", "after", "count",
+        "excluded_kinds", "messages",
+    }
     assert data["chat_id"] == 1 and data["msg_id"] == "c3a"
     assert data["before"] == 2 and data["after"] == 2
     assert data["count"] == 5

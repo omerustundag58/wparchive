@@ -14,6 +14,7 @@ import re
 import shutil
 import sqlite3
 import threading
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -112,15 +113,41 @@ MESSAGE_KIND_FILTERS = (
 )
 _MESSAGE_KIND_GROUPS = {"media": ("image", "video", "sticker")}
 
+# The single kind stored on reaction rows; upper layers exclude them by
+# default and pass include_reactions=True to see them.
+REACTION_KIND = "reaction"
 
-def _message_kind_condition(msg_kind: str | None) -> tuple[str | None, list]:
+
+def _message_kind_condition(
+    msg_kind: str | Sequence[str] | None,
+) -> tuple[str | None, list]:
+    """SQL condition for a message-kind filter (scalar or sequence).
+
+    A sequence may mix aliases and concrete kinds ("media", "text", ...);
+    aliases expand to their group members and duplicates are dropped.
+    """
     if not msg_kind:
         return None, []
-    values = _MESSAGE_KIND_GROUPS.get(msg_kind, (msg_kind,))
+    if isinstance(msg_kind, str):
+        values = _MESSAGE_KIND_GROUPS.get(msg_kind, (msg_kind,))
+    else:
+        expanded: list[str] = []
+        for item in msg_kind:
+            expanded.extend(_MESSAGE_KIND_GROUPS.get(item, (item,)))
+        values = tuple(dict.fromkeys(expanded))
+    if not values:
+        return None, []
     if len(values) == 1:
         return "messages.kind = ?", [values[0]]
     placeholders = ",".join("?" for _ in values)
     return f"messages.kind IN ({placeholders})", list(values)
+
+
+def _reaction_condition(include_reactions: bool | None) -> tuple[str | None, list]:
+    """SQL condition excluding reaction rows unless they are wanted."""
+    if include_reactions:
+        return None, []
+    return "messages.kind != ?", [REACTION_KIND]
 
 
 def _has_media_condition(has_media: bool | None) -> str | None:
@@ -542,8 +569,9 @@ class Store:
         date_to: str | None,
         deleted: bool | None,
         kind: str | None,
-        msg_kind: str | None = None,
+        msg_kind: str | Sequence[str] | None = None,
         has_media: bool | None = None,
+        include_reactions: bool = True,
     ) -> _SearchClauses:
         """Single source of truth for the WHERE/JOIN SQL of search() and
         search_count(), so the two can never drift apart.
@@ -592,6 +620,10 @@ class Store:
         hm_cond = _has_media_condition(has_media)
         if hm_cond:
             conds.append(hm_cond)
+        rx_cond, rx_params = _reaction_condition(include_reactions)
+        if rx_cond:
+            conds.append(rx_cond)
+            cparams.extend(rx_params)
         clause = " AND ".join(([fts_cond] if fts_cond else []) + conds) or "1=1"
         params = [*([fts_param] if fts_cond else []), *cparams]
         return _SearchClauses(
@@ -614,13 +646,15 @@ class Store:
         date_to: str | None = None,
         deleted: bool | None = None,
         kind: str | None = None,
-        msg_kind: str | None = None,
+        msg_kind: str | Sequence[str] | None = None,
         has_media: bool | None = None,
         page: int = 1,
         page_size: int = 50,
+        include_reactions: bool = True,
     ) -> list[sqlite3.Row]:
         sc = self._compile_search_clauses(
-            q, chat, sender, date_from, date_to, deleted, kind, msg_kind, has_media
+            q, chat, sender, date_from, date_to, deleted, kind, msg_kind,
+            has_media, include_reactions,
         )
         join = (
             "FROM messages JOIN chats ON chats.id = messages.chat_id "
@@ -706,8 +740,9 @@ class Store:
         date_to: str | None = None,
         deleted: bool | None = None,
         kind: str | None = None,
-        msg_kind: str | None = None,
+        msg_kind: str | Sequence[str] | None = None,
         has_media: bool | None = None,
+        include_reactions: bool = True,
     ) -> int:
         """Mirror search() filters; return total rows matching them.
 
@@ -717,7 +752,8 @@ class Store:
         stays cheaper without it.)
         """
         sc = self._compile_search_clauses(
-            q, chat, sender, date_from, date_to, deleted, kind, msg_kind, has_media
+            q, chat, sender, date_from, date_to, deleted, kind, msg_kind,
+            has_media, include_reactions,
         )
         sql = f"SELECT COUNT(*) FROM messages JOIN chats ON chats.id = messages.chat_id{sc.fts_join} WHERE {sc.clause}"
         try:
@@ -751,8 +787,11 @@ class Store:
                 (limit,),
             ).fetchall()
 
-    def recent(self, limit: int = 60, kind: str | None = None,
-               msg_kind: str | None = None, has_media: bool | None = None) -> list[sqlite3.Row]:
+    def recent(
+        self, limit: int = 60, kind: str | None = None,
+        msg_kind: str | Sequence[str] | None = None, has_media: bool | None = None,
+        include_reactions: bool = True,
+    ) -> list[sqlite3.Row]:
         conds: list[str] = []
         params: list = []
         if kind:
@@ -765,6 +804,10 @@ class Store:
         hm_cond = _has_media_condition(has_media)
         if hm_cond:
             conds.append(hm_cond)
+        rx_cond, rx_params = _reaction_condition(include_reactions)
+        if rx_cond:
+            conds.append(rx_cond)
+            params.extend(rx_params)
         where = " WHERE " + " AND ".join(conds) if conds else ""
         params.append(limit)
         with self._lock:
@@ -805,7 +848,8 @@ class Store:
 
     def chat_messages(
         self, chat_id: int, page: int = 1, page_size: int = 50,
-        msg_kind: str | None = None, has_media: bool | None = None,
+        msg_kind: str | Sequence[str] | None = None, has_media: bool | None = None,
+        include_reactions: bool = True,
     ) -> list[sqlite3.Row]:
         """One page of a chat's history: page 1 = the NEWEST page_size
         messages, ascending inside the page; ?page=N walks back in time.
@@ -826,6 +870,10 @@ class Store:
         hm_cond = _has_media_condition(has_media)
         if hm_cond:
             conds.append(hm_cond)
+        rx_cond, rx_params = _reaction_condition(include_reactions)
+        if rx_cond:
+            conds.append(rx_cond)
+            params.extend(rx_params)
         params.extend([page_size, (page - 1) * page_size])
         with self._lock:
             rows = self._conn.execute(
@@ -842,6 +890,7 @@ class Store:
 
     def context_messages(
         self, chat_id: int, sent_at: str, row_id: int, before: int, after: int,
+        include_reactions: bool = True, exclude_kinds: Sequence[str] = (),
     ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
         """Messages immediately around one message, ordered chronologically.
 
@@ -849,26 +898,40 @@ class Store:
         a stable order. Returns (before_rows, after_rows): up to *before*
         rows preceding the target and up to *after* rows following it, both
         ascending; the target row itself is never included.
+
+        Kinds listed in ``exclude_kinds`` (plus reaction rows unless
+        ``include_reactions``) are filtered out inside the SQL window queries,
+        so before/after counts stay consistent with what is returned.
         """
+        excluded: list[str] = [k for k in exclude_kinds if k]
+        if not include_reactions and REACTION_KIND not in excluded:
+            excluded.append(REACTION_KIND)
         select = (
             "SELECT messages.*, chats.jid AS chat_jid, chats.name AS chat_name, "
             "chats.kind AS chat_kind, media.path AS media_path, media.mime AS media_mime "
             "FROM messages JOIN chats ON chats.id = messages.chat_id "
             "LEFT JOIN media ON media.sha256 = messages.media_sha256"
         )
+        if excluded:
+            marks = ",".join("?" for _ in excluded)
+            select += f" WHERE messages.chat_id = ? AND messages.kind NOT IN ({marks}) AND "
+            base_params: list = [chat_id, *excluded]
+        else:
+            select += " WHERE messages.chat_id = ? AND "
+            base_params = [chat_id]
         with self._lock:
             before_rows = self._conn.execute(
-                f"{select} WHERE messages.chat_id = ? AND "
+                f"{select} "
                 "(messages.sent_at < ? OR (messages.sent_at = ? AND messages.id < ?)) "
                 "ORDER BY messages.sent_at DESC, messages.id DESC LIMIT ?",
-                (chat_id, sent_at, sent_at, row_id, before),
+                [*base_params, sent_at, sent_at, row_id, before],
             ).fetchall()
             before_rows.reverse()  # nearest-to-target last -> ascending
             after_rows = self._conn.execute(
-                f"{select} WHERE messages.chat_id = ? AND "
+                f"{select} "
                 "(messages.sent_at > ? OR (messages.sent_at = ? AND messages.id > ?)) "
                 "ORDER BY messages.sent_at ASC, messages.id ASC LIMIT ?",
-                (chat_id, sent_at, sent_at, row_id, after),
+                [*base_params, sent_at, sent_at, row_id, after],
             ).fetchall()
             return before_rows, after_rows
 
@@ -902,13 +965,15 @@ class Store:
         date_to: str | None = None,
         deleted: bool | None = None,
         kind: str | None = None,
-        msg_kind: str | None = None,
+        msg_kind: str | Sequence[str] | None = None,
         has_media: bool | None = None,
+        include_reactions: bool = True,
     ) -> list[sqlite3.Row]:
         """All messages matching the usual filters, without raw_json, for
         vector ranking. Filter semantics are identical to search()."""
         sc = self._compile_search_clauses(
-            None, chat, sender, date_from, date_to, deleted, kind, msg_kind, has_media
+            None, chat, sender, date_from, date_to, deleted, kind, msg_kind,
+            has_media, include_reactions,
         )
         select = (
             "SELECT messages.id, messages.chat_id, messages.msg_id, "
@@ -941,6 +1006,222 @@ class Store:
         )
         with self._lock:
             return self._conn.execute(sql, values).fetchall()
+
+    def chats_for_media_shas(self, shas: list[str]) -> dict[str, list[sqlite3.Row]]:
+        """Distinct chats whose messages reference each media sha256.
+
+        Returns ``{sha256: [chat row (id, jid, name, kind), ...]}``; shas with
+        no linked messages map to an empty list. Used to tell group vs DM
+        media apart in the read-only media tools.
+        """
+        values = [str(s) for s in shas if s]
+        if not values:
+            return {}
+        marks = ",".join("?" for _ in values)
+        sql = (
+            "SELECT DISTINCT messages.media_sha256 AS sha, chats.id, chats.jid, "
+            "chats.name, chats.kind "
+            "FROM messages JOIN chats ON chats.id = messages.chat_id "
+            f"WHERE messages.media_sha256 IN ({marks}) "
+            "ORDER BY chats.id"
+        )
+        links: dict[str, list[sqlite3.Row]] = {sha: [] for sha in values}
+        with self._lock:
+            for row in self._conn.execute(sql, values):
+                links.setdefault(str(row["sha"]), []).append(row)
+        return links
+
+    def get_messages_by_ids(
+        self, chat_id: int, msg_ids: Sequence[str],
+    ) -> list[sqlite3.Row]:
+        """Fetch several messages of one chat in the requested order.
+
+        Only found msg_ids are returned (missing ones are the caller's job to
+        report); duplicates in ``msg_ids`` yield the same row twice.
+        """
+        wanted = [str(m) for m in msg_ids if str(m)]
+        if not wanted:
+            return []
+        marks = ",".join("?" for _ in set(wanted))
+        sql = (
+            "SELECT messages.*, media.path AS media_path, media.mime AS media_mime, "
+            "media.compressed AS media_compressed "
+            "FROM messages LEFT JOIN media ON media.sha256 = messages.media_sha256 "
+            f"WHERE messages.chat_id = ? AND messages.msg_id IN ({marks})"
+        )
+        with self._lock:
+            by_id = {
+                row["msg_id"]: row
+                for row in self._conn.execute(sql, [chat_id, *set(wanted)])
+            }
+        return [by_id[m] for m in wanted if m in by_id]
+
+    def chats_by_ids(self, ids: Sequence[int]) -> dict[int, sqlite3.Row]:
+        """Chat rows by numeric id (missing ids are absent from the result)."""
+        values = sorted({int(i) for i in ids})
+        if not values:
+            return {}
+        marks = ",".join("?" for _ in values)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM chats WHERE id IN ({marks})", values
+            ).fetchall()
+        return {int(r["id"]): r for r in rows}
+
+    def get_chat_by_jid(self, jid: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT * FROM chats WHERE jid = ?", (str(jid),)
+            ).fetchone()
+
+    def last_senders_for_chats(self, chat_ids: Sequence[int]) -> dict[int, sqlite3.Row]:
+        """Most recent message sender per chat id (for resolve_chat hints).
+
+        Uses ROW_NUMBER() over the (sent_at DESC, id DESC) window, mirroring
+        the chat_messages ordering; chats without messages are absent.
+        """
+        values = sorted({int(i) for i in chat_ids})
+        if not values:
+            return {}
+        marks = ",".join("?" for _ in values)
+        sql = (
+            "SELECT chat_id, sender_name, sender_jid, sent_at FROM ("
+            "SELECT messages.chat_id AS chat_id, messages.sender_name, "
+            "messages.sender_jid, messages.sent_at, ROW_NUMBER() OVER ("
+            "PARTITION BY messages.chat_id ORDER BY messages.sent_at DESC, "
+            "messages.id DESC) AS rn FROM messages "
+            f"WHERE messages.chat_id IN ({marks})"
+            ") WHERE rn = 1"
+        )
+        with self._lock:
+            rows = self._conn.execute(sql, values).fetchall()
+        return {int(r["chat_id"]): r for r in rows}
+
+    def media_caption_candidates(self, limit: int = 50000) -> list[sqlite3.Row]:
+        """(media_sha256, caption, text) of media messages with a caption.
+
+        Small read for search_media_text's caption matching: captions are
+        short, so folding them in Python (Turkish-aware) stays cheap; the
+        limit bounds pathological archives.
+        """
+        with self._lock:
+            return self._conn.execute(
+                """SELECT media_sha256, caption, text FROM messages
+                   WHERE media_sha256 IS NOT NULL
+                     AND caption IS NOT NULL AND caption != ''
+                   ORDER BY sent_at DESC LIMIT ?""",
+                (max(1, int(limit)),),
+            ).fetchall()
+
+    def _digest_clauses(
+        self,
+        chat_ids: list[int] | None,
+        chat_jids: list[str] | None,
+        date_from: str | None,
+        date_to: str | None,
+        kinds: Sequence[str] | None,
+        include_reactions: bool,
+        skip_empty: bool,
+        cursor_sent_at: str | None,
+        cursor_id: int | None,
+    ) -> tuple[str, list]:
+        """Shared WHERE body + params for digest_messages()/digest_count()."""
+        conds: list[str] = []
+        params: list = []
+        if chat_ids:
+            marks = ",".join("?" for _ in chat_ids)
+            conds.append(f"messages.chat_id IN ({marks})")
+            params.extend(chat_ids)
+        if chat_jids:
+            marks = ",".join("?" for _ in chat_jids)
+            conds.append(f"chats.jid IN ({marks})")
+            params.extend(chat_jids)
+        if date_from:
+            conds.append("messages.sent_at >= ?")
+            params.append(date_from)
+        if date_to:
+            conds.append("messages.sent_at <= ?")
+            params.append(date_to)
+        mk_cond, mk_params = _message_kind_condition(kinds or None)
+        if mk_cond:
+            conds.append(mk_cond)
+            params.extend(mk_params)
+        rx_cond, rx_params = _reaction_condition(include_reactions)
+        if rx_cond:
+            conds.append(rx_cond)
+            params.extend(rx_params)
+        if skip_empty:
+            # Noise markers: system rows that carry no content at all (they
+            # are never deletions; deleted originals are always kept).
+            conds.append(
+                "(messages.is_deleted = 1 OR "
+                "(messages.text IS NOT NULL AND messages.text != '') OR "
+                "(messages.caption IS NOT NULL AND messages.caption != ''))"
+            )
+        if cursor_sent_at is not None and cursor_id is not None:
+            conds.append(
+                "(messages.sent_at > ? OR "
+                "(messages.sent_at = ? AND messages.id > ?))"
+            )
+            params.extend([cursor_sent_at, cursor_sent_at, cursor_id])
+        return (" AND ".join(conds) if conds else "1=1"), params
+
+    def digest_messages(
+        self,
+        chat_ids: list[int] | None = None,
+        chat_jids: list[str] | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        kinds: Sequence[str] | None = None,
+        include_reactions: bool = False,
+        skip_empty: bool = True,
+        cursor_sent_at: str | None = None,
+        cursor_id: int | None = None,
+        limit: int = 200,
+    ) -> list[sqlite3.Row]:
+        """Chronological page for digest(): oldest first, capped at ``limit``.
+
+        Read-only summary query over the same rows the message tools return,
+        with reactions and empty system rows filtered out by default.
+        """
+        clause, params = self._digest_clauses(
+            chat_ids, chat_jids, date_from, date_to, kinds,
+            include_reactions, skip_empty, cursor_sent_at, cursor_id,
+        )
+        sql = (
+            "SELECT messages.*, chats.jid AS chat_jid, chats.name AS chat_name, "
+            "chats.kind AS chat_kind, media.path AS media_path, media.mime AS media_mime "
+            "FROM messages JOIN chats ON chats.id = messages.chat_id "
+            "LEFT JOIN media ON media.sha256 = messages.media_sha256 "
+            f"WHERE {clause} "
+            "ORDER BY messages.sent_at ASC, messages.id ASC LIMIT ?"
+        )
+        with self._lock:
+            return self._conn.execute(sql, [*params, max(1, int(limit))]).fetchall()
+
+    def digest_count(
+        self,
+        chat_ids: list[int] | None = None,
+        chat_jids: list[str] | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        kinds: Sequence[str] | None = None,
+        include_reactions: bool = False,
+        skip_empty: bool = True,
+        cursor_sent_at: str | None = None,
+        cursor_id: int | None = None,
+    ) -> int:
+        """Total rows matching digest_messages() filters (no LIMIT applied)."""
+        clause, params = self._digest_clauses(
+            chat_ids, chat_jids, date_from, date_to, kinds,
+            include_reactions, skip_empty, cursor_sent_at, cursor_id,
+        )
+        sql = (
+            "SELECT COUNT(*) FROM messages JOIN chats ON chats.id = messages.chat_id "
+            f"WHERE {clause}"
+        )
+        with self._lock:
+            return int(self._conn.execute(sql, params).fetchone()[0])
 
     # ------------------------------------------------------------------ backup
     def optimize_db(self) -> None:

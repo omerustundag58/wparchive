@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite FTS5">
   <img src="https://img.shields.io/badge/MCP-read--only-6E56CF" alt="MCP read-only">
   <img src="https://img.shields.io/badge/anlamsal%20arama-yerel%20Qwen3-0EA5E9" alt="Yerel anlamsal arama">
-  <img src="https://img.shields.io/badge/testler-248%20ge%C3%A7ti-brightgreen" alt="248 test geçti">
+  <img src="https://img.shields.io/badge/testler-285%20ge%C3%A7ti-brightgreen" alt="285 test geçti">
   <img src="https://img.shields.io/badge/durum-aktif%20geli%C5%9Ftirme-blue" alt="Aktif geliştirme">
 </p>
 
@@ -15,7 +15,7 @@
 > Bu depo kişisel bir arşiv aracıdır; WhatsApp oturumu, mesaj veritabanı, medya dosyaları, yedekler ve API anahtarları repoya dahil değildir.
 
 - **CLI (birincil arayüz):** arama, filtreleme, dışa aktarma, yedekleme, sağlık kontrolü, anlamsal indeks
-- **MCP sunucusu:** 10 salt-okunur araç (FTS5 + anlamsal arama + bağlam penceresi)
+- **MCP sunucusu:** 22 salt-okunur araç (FTS5 + anlamsal + hibrit arama + medya OCR/transkript + görevler + bağlam penceresi)
 - **Anlamsal arama:** yerel Qwen3-Embedding + ayrı, yeniden üretilebilir vektör indeksi
 - **Web arayüzü:** isteğe bağlı FastAPI arayüzü (`127.0.0.1:8081`)
 - **Medya hattı:** SHA-256 tekilleştirme, WebP/video/ses sıkıştırma, EXIF GPS temizleme
@@ -113,15 +113,20 @@ $W sync-names             # oturum DB'sinden isim/kişi geri doldurma
 $W db-optimize            # FTS5 optimize + WAL checkpoint
 $W search "kedi" [--chat ID|JID] [--sender ...] [--from YYYY-MM-DD]
                     [--to YYYY-MM-DD] [--deleted any|0|1] [--kind ...]
-                    [--type text|audio|document|media|image|video|sticker|...]
-                    [--with-media any|yes|no] [--semantic] [--min-score F]
+                    [--type TYPE]... [--with-media any|yes|no]
+                    [--semantic|--hybrid] [--min-score F]
+                    [--view compact|full] [--include-reactions]
                     [--page N] [--page-size N] [--json]
 $W semantic-index [--rebuild] [--batch-size N] [--json] [--quiet]
 $W extract [--limit N] [--force] [--retry-errors] [--sha SHA] [--json] [--quiet]
 $W search-media "kelime" [--page N] [--page-size N] [--json]
+$W digest [--since ZAMAN] [--since-message-id ID] [--chat ...] [--kind ...]
+                    [--max-chars N] [--json]
+$W resolve-chat "isim" [--json]
 $W tasks extract|list|upcoming|due|add|done|dismiss|stats ...
 $W chats [--kind group|dm|channel|status|other] [--json]
-$W messages CHAT_ID [--type ...] [--with-media any|yes|no]
+$W messages CHAT_ID [--type TYPE]... [--with-media any|yes|no]
+                    [--view compact|full] [--include-reactions]
                     [--page N] [--page-size N] [--json]
 $W stats [--json]         # özet istatistikler + anlamsal indeks durumu
 $W doctor [--json]        # salt-okunur sağlık kontrolü (exit 0 sağlıklı, 1 kritik)
@@ -239,20 +244,27 @@ SELECT/okuma sorguları yapar.
 
 Araçlar:
 
-- `wparchive_search_messages` — FTS5 arama; sohbet türü, mesaj türü (`text/audio/document/media/...`), medya dosyası, gönderen, tarih, silinme filtreleri + sayfalama
+- `wparchive_search_messages` — FTS5 arama; sohbet türü, mesaj türü (skaler veya `["image","text"]` dizi), medya dosyası, gönderen, tarih, silinme filtreleri + sayfalama; kompakt sonuçlarda eşleşen pasaj (`snippet`)
 - `wparchive_semantic_search` — yerel embedding ile anlamsal arama (aynı filtreler + `min_score` + `score`); `semantic-index` gerektirir
 - `wparchive_hybrid_search` — FTS5 + semantik sonuçları RRF (k=60) ile birleştirir; semantik indeks yoksa FTS5'e düşer
-- `wparchive_search_media_text` — OCR/PDF/transkript metinlerinde arama (yan DB)
-- `wparchive_extraction_status` — OCR/transkripsiyon indeksi durumu
-- `wparchive_list_tasks`, `wparchive_upcoming_tasks`, `wparchive_due_tasks`, `wparchive_task_stats` — görev/hatırlatma sorguları (salt-okunur)
 - `wparchive_recent_messages` — en yeni mesajlar (sohbet/mesaj türü ve medya filtresiyle)
 - `wparchive_list_chats` — sohbetler + id/jid/kind/mesaj sayısı
 - `wparchive_get_chat_messages` — bir sohbetin mesaj sayfası (mesaj türü/medya filtresiyle)
-- `wparchive_get_message` — tek mesaj + medya meta verisi
-- `wparchive_get_conversation_context` — bir mesajı öncesi/sonrasıyla kronolojik bağlam penceresi (hedef `is_target=true`, `before/after` 0–50 aralığına kırpılır)
-- `wparchive_get_media` — sha256 ile medya kaydı (dosya var mı bilgisi)
+- `wparchive_get_message` — tek mesaj + medya meta verisi + OCR metni/çıkarım durumu + `linked_chats`
+- `wparchive_get_messages` — birden çok mesajı sıralı getirir (`chat_id`, `msg_ids`; eksikler `missing`)
+- `wparchive_get_conversation_context` — bir mesajı öncesi/sonrasıyla kronolojik bağlam penceresi (hedef `is_target=true`, `before/after` 0–50 aralığına kırpılır, `exclude_kinds` ile reaksiyonlar dışarıda bırakılabilir)
+- `wparchive_resolve_chat` — sohbet adı/jid/id'den bulanık arama (Türkçe karakter katlama; adsız sohbetlerde jid + son gönderen)
+- `wparchive_digest` — "yeni ne var?" özeti: `since`/`since_message_id` imleci, `next_cursor`, sohbet/jid/ad filtresi, mesaj türleri, karakter bütçesi; reaksiyon ve gürültüyü atlar
+- `wparchive_get_media` — sha256 ile medya kaydı (dosya var mı bilgisi + `ocr_text`/durum/`linked_chats`)
+- `wparchive_get_media_text` — medya OCR/PDF/transkript metnini doğrudan döndürür (durum: ok/empty/error/skipped/not_extracted)
+- `wparchive_get_media_content` — görseli MCP `image` içeriği olarak döndürür (`max_px`, varsayılan 1200; raster görseller; PDF için `get_media_text`)
+- `wparchive_search_media_text` — OCR/PDF/transkript **ve altyazı** metinlerinde arama; eşleşme kaynağı (`match_sources`), pasaj, dosya bilgisi ve `linked_chats`
+- `wparchive_extraction_status` — OCR/transkripsiyon indeksi durumu
 - `wparchive_list_senders` — gönderenler + mesaj sayıları
-- `wparchive_stats` — mesaj/sohbet/silinen/medya/disk istatistikleri
+- `wparchive_list_tasks`, `wparchive_upcoming_tasks`, `wparchive_due_tasks`, `wparchive_task_stats` — görev/hatırlatma sorguları (salt-okunur; `source_chat_kind/jid/name` ile DM riski işaretlenir)
+- `wparchive_stats` — mesaj/sohbet/silinen/medya/disk/çıkarım/görev istatistikleri
+
+MCP mesaj çıktıları varsayılan olarak **kompakt** görünümdedir (`view="compact"`: kısa alanlar, 500 karakter metin/altyazı + `truncated`, arama pasajı); tüm alanlar için `view="full"` verin. Reaksiyon mesajları varsayılan olarak hariç tutulur (`include_reactions=true` ile eklenebilir). Araç hataları `{error, code, fix}` JSON'u ile yapılandırılmış `ToolError` olarak döner (SDK başına `Error executing tool ...: ` ekleyebilir).
 
 Varsayılan taşıma **stdio**'dur (istemci süreci başlatır). OpenCode / Claude
 Desktop benzeri istemcilerde örnek yerel yapılandırma:
@@ -475,7 +487,7 @@ etkinleşir.
 cd /home/omer/wparchive && .venv/bin/python -m pytest tests/ -q
 ```
 
-248 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
+285 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
 (bulunan/bulunamayan/mezar taşı kurtarma), toplu transaction/rollback, geçiş
 migration'ı, foto WebP+EXIF-GPS, video 720p (gerçek ffmpeg), ses Opus,
 sticker/belge olduğu gibi, sıkıştırma işe yaramazsa orijinali saklama,
@@ -483,7 +495,7 @@ indirme limiti/pacing/zaman aşımı/kurtarma, history medya ön eleme ve
 batch/revoke sıralaması, yedek katmanlı saklama + gzip, config geriye uyumluluk,
 export Markdown + `[SİLİNDİ]` + `--all`, web uç noktaları + path-traversal,
 CLI JSON/insan çıktısı, çoklu filtreler (mesaj türü/medya/sohbet/gönderen),
-MCP araçları/işaretleri/salt-okunurluk (17 araç) + bağlam aracı, anlamsal indeks
+MCP araçları/işaretleri/salt-okunurluk (22 araç) + bağlam aracı, kompakt görünüm, reaksiyon filtresi, digest/imleç, medya içerik/metin araçları, yapılandırılmış hatalar, anlamsal indeks
 (artımlı/rebuild/eski kayıt temizleme, sahte embedding motoru ile sıralama +
 tüm filtreler + sayfalama, indeks yoksa/uyumsuzsa hata), CLI/MCP/web anlamsal
 arama ve `doctor` kontrolleri (sağlıklı arşiv, eksik medya, eski yedek,
@@ -500,7 +512,9 @@ başına tek embedding motoru ve yanlış/doğrulanamayan sunucuyu reddetme.
 - Mesaj **düzenlemeleri** arşivlenmez (orijinal korunur; `events`'e
   `message_edit` yazılır).
 - Medya indirme yalnızca tek işte sıralanır (FFI güvenliği), sıkıştırma paralel.
-- MCP HTTP taşımasında auth yoktur; yalnızca localhost'ta kullanılmalıdır.
+- MCP HTTP/web LAN için `[api] token` bearer auth zorunludur; token yoksa loopback dışına bağlanmaz. Firewall ile 8081/8082 portlarını LAN'a kısıtlayın; HTTPS yoktur.
+- `wparchive_get_media_content` yalnızca raster görselleri döndürür; PDF için `unsupported_media` hatası verir, `wparchive_get_media_text` kullanın.
+- Semantik indekse yalnızca mesaj metni/altyazı gömülür; OCR/Whisper transkriptleri `wparchive_search_media_text` ile aranır.
 - Anlamsal arama harici `llama-server` + GGUF model gerektirir (varsayılan
   Qwen3-Embedding-0.6B q8_0 ~610 MB); indeks dosyası `semantic/embeddings.sqlite`
   ana yedeğe dahil değildir ve `semantic-index` ile yeniden üretilebilir. OCR/transkript (`extract/text.sqlite`) ve görev (`tasks/tasks.sqlite`) yan DB'leri de yedek dışındadır, yeniden üretilebilir. Zaman dilimi `timezone` ayarı (varsayılan `Europe/Istanbul`); gün filtreleri yerel gündür, MCP yanıtları UTC + `*_local` alanları içerir. `search --hybrid` / `search-media` / `tasks` komutları CLI'da kullanılabilir.
