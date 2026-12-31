@@ -894,23 +894,24 @@ def build_index(
                     done_work += len(chunk)
                     if progress:
                         progress(done_work, total_work)
-                for start in range(0, len(pending_media), batch):
-                    chunk = pending_media[start:start + batch]
-                    bodies = [c for _, chunks, _ in chunk for c in chunks]
+                media_items: list[tuple[str, int, str, str]] = []
+                for sha, chunks, hashes in pending_media:
+                    for idx, (text, h) in enumerate(zip(chunks, hashes)):
+                        media_items.append((sha, idx, h, text))
+                for start in range(0, len(media_items), batch):
+                    chunk = media_items[start:start + batch]
+                    bodies = [text for _sha, _idx, _h, text in chunk]
                     vecs = eng.embed_texts(bodies, query=False)
-                    if len(vecs) != len(bodies):
+                    if len(vecs) != len(chunk):
                         raise SemanticUnavailable("embedding count mismatch")
                     rows = []
-                    pos = 0
-                    for sha, chunks, hashes in chunk:
-                        for idx, h in enumerate(hashes):
-                            arr = finalize_vector(vecs[pos], dims)
-                            rows.append((sha, idx, h, arr.tobytes()))
-                            pos += 1
+                    for (sha, idx, h, _text), vec in zip(chunk, vecs):
+                        arr = finalize_vector(vec, dims)
+                        rows.append((sha, idx, h, arr.tobytes()))
                     db.upsert_media_batch(rows, sem.model, dims)
-                    stats["media_embedded"] += len(bodies)
+                    stats["media_embedded"] += len(chunk)
                     stats["media_batches"] += 1
-                    done_work += len(bodies)
+                    done_work += len(chunk)
                     if progress:
                         progress(done_work, total_work)
             finally:
