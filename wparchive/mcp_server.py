@@ -37,8 +37,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from pydantic import BaseModel, Field
 
+from .ask import ask
 from .auth import TokenAuthMiddleware, validate_api_binding
+from .briefings import build_briefing
 from .config import Config
+from .profiles import chat_profile, person_profile, topic_timeline
 from .semantic import SemanticUnavailable
 from .service import (
     MAX_BATCH_MSG_IDS,
@@ -114,6 +117,12 @@ _FIX_BY_CODE = {
     "media_decode_failed": "use wparchive_get_media for the raw file path instead",
     "semantic_unavailable": "run: python -m wparchive semantic-index (then retry)",
     "empty_query": "repeat the call with a non-empty query",
+    "empty_question": "ask a natural-language question mentioning topic words, a chat or a date (e.g. 'dün kedi fotoğrafı var mı')",
+    "empty_keywords": "mention topic words or a date expression ('bugün', 'bu hafta', '14 aralık 2026'), or pass chat=/msg_kind= filters",
+    "invalid_max_evidence": "pass an integer between 1 and 20",
+    "sender_not_found": "use wparchive_list_senders to browse known sender names/jids, then retry with the exact name or jid",
+    "ambiguous_sender": "repeat with the exact jid of the intended sender",
+    "ambiguous_chat": "repeat with the exact chat id or jid of the intended chat",
     "empty_msg_ids": "collect msg_id values from wparchive_search_messages or wparchive_get_chat_messages",
     "too_many_ids": "split the request into batches of at most 200 msg_ids",
     "invalid_msg_kind": "use one or more of: media, text, audio, document, image, video, sticker, reaction, poll, location, contact, other",
@@ -271,6 +280,39 @@ class SemanticMessageOut(MessageOut):
     score: float
 
 
+class MediaHitOut(BaseModel):
+    """One media hit from semantic/hybrid search (OCR/transcript match)."""
+
+    model_config = {"extra": "allow"}
+
+    sha256: str = Field(description="Media sha256 (use with wparchive_get_media_text).")
+    score: float = Field(
+        description="Cosine similarity of the best matching OCR/transcript chunk."
+    )
+    kind: str | None = Field(
+        default=None, description="Extraction kind: image/pdf/audio (null when unknown)."
+    )
+    mime: str | None = None
+    width: int | None = None
+    height: int | None = None
+    duration: float | None = None
+    extraction_status: str | None = Field(
+        default=None,
+        description="Sidecar status at search time: ok/empty/error/skipped/not_extracted.",
+    )
+    snippet: str | None = Field(
+        default=None, description="OCR/transcript passage around the query match."
+    )
+    messages: list[MessageOut] = Field(
+        default_factory=list,
+        description="Linked archive messages carrying this media (newest first).",
+    )
+    linked_chats: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Distinct chats referencing this media (id/name/jid/kind).",
+    )
+
+
 class SemanticSearchResponse(BaseModel):
     query: str
     mode: str = "semantic"
@@ -282,7 +324,12 @@ class SemanticSearchResponse(BaseModel):
     page_size: int
     count: int
     total: int
+    media_total: int = Field(
+        default=0,
+        description="Number of media (OCR/transcript) hits before pagination.",
+    )
     results: list[SemanticMessageOut]
+    media_results: list[MediaHitOut] = Field(default_factory=list)
 
 
 class HybridMessageOut(MessageOut):
@@ -324,7 +371,16 @@ class HybridSearchResponse(BaseModel):
     total_approximate: bool = Field(
         description="True when the candidate pool cap may have truncated the result total."
     )
+    media_candidates: int = Field(
+        default=0,
+        description="Number of media (OCR/transcript) hits found by the semantic list.",
+    )
+    media_total: int = Field(
+        default=0,
+        description="Number of media (OCR/transcript) hits before pagination.",
+    )
     results: list[HybridMessageOut]
+    media_results: list[MediaHitOut] = Field(default_factory=list)
 
 
 class ChatOut(BaseModel):
@@ -554,6 +610,56 @@ class TaskSinceResponse(BaseModel):
     window_minutes: int | None = None
 
 
+class AskResponse(BaseModel):
+    """wparchive_ask: extractive answer + ranked evidence (dynamic shape)."""
+
+    model_config = {"extra": "allow"}
+    question: str
+    mode: str
+    methods: list[dict[str, Any]]
+    interpretation: dict[str, Any]
+    answer: str
+    evidence: list[dict[str, Any]]
+    counts: dict[str, Any]
+    semantic_available: bool | None = None
+    generated_at: str | None = None
+    generated_at_local: str | None = None
+    notes: list[str] = Field(default_factory=list)
+
+
+class BriefingResponse(BaseModel):
+    """wparchive_briefing: Turkish daily/weekly briefing (dynamic shape)."""
+
+    model_config = {"extra": "allow"}
+    kind: str
+    period: str
+    generated_at: str | None = None
+    timezone: str | None = None
+    date: str | None = None
+    range: dict[str, Any]
+    messages: dict[str, Any]
+    chats: list[dict[str, Any]]
+    senders: list[dict[str, Any]]
+    media: dict[str, Any]
+    tasks: dict[str, Any]
+    archive: dict[str, Any]
+    semantic: dict[str, Any]
+    extraction: dict[str, Any]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ProfileResponse(BaseModel):
+    """wparchive_person_profile / chat_profile / topic_timeline (dynamic shape)."""
+
+    model_config = {"extra": "allow"}
+    kind: str
+    query: str | None = None
+    chat: Any = None
+    sender: dict[str, Any] | None = None
+    stats: dict[str, Any]
+    timeline: list[dict[str, Any]]
+
+
 def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
     service = ArchiveService(store, cfg)
     mcp = MCPServer(
@@ -561,14 +667,23 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
         instructions=(
             "Local, read-only archive of a personal WhatsApp account. Use the "
             "wparchive_* tools to search messages full-text (FTS5), "
-            "semantically (local embeddings, for meaning/synonyms) or hybrid "
-            "(both merged with Reciprocal Rank Fusion), browse chats, fetch a "
+            "semantically (local embeddings, for meaning/synonyms; also "
+            "surfaces OCR/transcript text of media in media_results) or "
+            "hybrid (both merged with Reciprocal Rank Fusion), browse chats, "
+            "fetch a "
             "message together with its surrounding conversation context, "
             "fetch media metadata, see the OCR/transcript text extracted "
             "from media (wparchive_get_media_text), view images directly "
             "(wparchive_get_media_content returns an image content block), "
             "resolve fuzzy chat names (wparchive_resolve_chat) and read a "
             "compact what's-new digest (wparchive_digest, cursor-capable). "
+            "Higher-level read-only views: wparchive_ask answers Turkish/"
+            "English natural-language questions with an extractive answer "
+            "plus ranked evidence citations, wparchive_briefing builds a "
+            "Turkish daily/weekly what's-new briefing, and "
+            "wparchive_person_profile / wparchive_chat_profile / "
+            "wparchive_topic_timeline summarize one person, one chat or one "
+            "topic over time (counts, breakdowns, chronological timelines). "
             "All tools are read-only; no message can be sent. Message tools "
             "return compact rows by default (view='full' for every field) "
             "and exclude reaction rows unless include_reactions=true. "
@@ -631,7 +746,10 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
             "Semantic (meaning-based) search over archived WhatsApp messages using "
             "local multilingual embeddings. Finds messages with similar meaning even "
             "when they do not contain the exact query words (synonyms, paraphrases, "
-            "Turkish/English cross-lingual queries). Supports the same filters as "
+            "Turkish/English cross-lingual queries). Also returns media whose indexed "
+            "OCR/PDF/transcript text matches (media_results with score, snippet and "
+            "the linked messages), so images, PDFs and voice notes are findable by "
+            "their content. Supports the same filters as "
             "wparchive_search_messages; results include a cosine similarity score "
             "(higher is better). Compact rows by default (view='full' for every "
             "field); reactions excluded unless include_reactions=true. Requires the "
@@ -672,7 +790,10 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
             "Hybrid search over archived WhatsApp messages: full-text (FTS5 bm25) "
             "and semantic (local embedding) rankings merged with Reciprocal Rank "
             "Fusion, so both exact word matches and meaning matches surface in "
-            "one list. Same filters as wparchive_search_messages; results include "
+            "one list. Media whose indexed OCR/PDF/transcript text matches joins "
+            "the semantic list through its linked message and is also reported in "
+            "media_results (score, OCR snippet, linked messages). Same filters as "
+            "wparchive_search_messages; results include "
             "a snippet around the match. Date-only bounds (YYYY-MM-DD) mean the "
             "local calendar day in the archive timezone, full ISO timestamps are "
             "honored exactly. Compact rows by default (view='full' for every "
@@ -1123,6 +1244,154 @@ def create_mcp_server(store: Store, cfg: Config) -> MCPServer:
     def wparchive_task_stats() -> dict[str, Any]:
         """Return task store statistics."""
         return service.task_stats()
+
+    @mcp.tool(
+        name="wparchive_ask",
+        annotations=READ_ONLY,
+        structured_output=True,
+        description=(
+            "Ask a Turkish/English natural-language question about the archive "
+            "and get a short extractive answer built ONLY from returned "
+            "evidence (deterministic rules, no LLM, no invented facts). "
+            "Parses relative/absolute dates ('bugün', 'dün', 'bu hafta', "
+            "'geçen ay', '3 gün önce', '2026-12-14', '14 aralık 2026'), topic "
+            "keywords, question type (who/what/when/count ...), media words "
+            "('fotoğraf', 'video', 'ses', 'belge') and task intent ('görev', "
+            "'hatırlatma'), then falls back across hybrid search, FTS, media "
+            "text (captions/OCR/transcripts) and task search until something "
+            "matches. Returns the parsed interpretation (keywords, date "
+            "window, detected chat), the retrieval mode/methods, ranked "
+            "evidence citations (messages/media/tasks) capped at max_evidence "
+            "and notes about relaxations. Read-only."
+        ),
+    )
+    def wparchive_ask(
+        question: Annotated[str, Field(min_length=1, description="Natural-language question (Turkish or English).")],
+        chat: Annotated[str | int | None, Field(description="Optional chat filter: id, jid or name.")] = None,
+        kind: DirKind = None,
+        msg_kind: MessageKindFilter = None,
+        sender: Annotated[str | None, Field(description="Optional sender jid or name filter.")] = None,
+        max_evidence: Annotated[int, Field(ge=1, le=20, description="Maximum evidence citations (1-20, default 8).")] = 8,
+        include_deleted: Annotated[bool, Field(description="true keeps deleted originals eligible (excluded by default).")] = False,
+    ) -> CallToolResult:
+        """Answer a natural-language question from the archive."""
+        try:
+            return _rows_result(AskResponse, ask(
+                service, question, chat=chat, kind=kind, msg_kind=msg_kind,
+                sender=sender, max_evidence=max_evidence,
+                include_deleted=include_deleted,
+            ))
+        except (SemanticUnavailable, LookupError, ValueError) as exc:
+            raise _tool_error(exc) from exc
+
+    @mcp.tool(
+        name="wparchive_briefing",
+        annotations=READ_ONLY,
+        structured_output=True,
+        description=(
+            "Build a Turkish daily/weekly briefing for one local calendar day "
+            "(daily) or ISO week Monday-Sunday (weekly): message totals per "
+            "chat and sender, media counts, tasks due/overdue/new, archive "
+            "health (semantic index, extraction sidecar) and Turkish "
+            "freshness warnings. Deterministic template work over read-only "
+            "queries (digest/stats/tasks) - no LLM, nothing is saved. Use the "
+            "optional date anchor (YYYY-MM-DD, default: today) and timezone "
+            "override (default: configured archive timezone)."
+        ),
+    )
+    def wparchive_briefing(
+        period: Annotated[Literal["daily", "weekly"], Field(description="'daily' (one local day) or 'weekly' (the ISO week containing the anchor date).")] = "daily",
+        date: Annotated[str | None, Field(description="Anchor date YYYY-MM-DD (default: today in the timezone).")] = None,
+        timezone: Annotated[str | None, Field(description="IANA timezone name overriding the configured archive timezone.")] = None,
+    ) -> CallToolResult:
+        """Build a Turkish daily/weekly briefing (read-only, not saved)."""
+        try:
+            return _rows_result(BriefingResponse, build_briefing(
+                service, period, date=date, timezone=timezone,
+            ))
+        except (LookupError, ValueError) as exc:
+            raise _tool_error(exc) from exc
+
+    @mcp.tool(
+        name="wparchive_person_profile",
+        annotations=READ_ONLY,
+        structured_output=True,
+        description=(
+            "Extractive profile + timeline for one person (no LLM): fuzzy "
+            "Turkish-aware name/jid match (ALİ/ali/Ali match), exact totals "
+            "(messages/media/deleted), per-chat breakdown, first/last "
+            "activity and a chronological timeline of the most recent "
+            "messages. Raises sender_not_found / ambiguous_sender with "
+            "candidate lists; use wparchive_list_senders to browse names. "
+            "Read-only."
+        ),
+    )
+    def wparchive_person_profile(
+        sender_query: Annotated[str, Field(min_length=1, description="Person name (full or part, Turkish fold aware) or a jid.")],
+        limit: Annotated[int, Field(ge=1, le=200, description="Timeline cap: most recent messages rendered chronologically.")] = 50,
+        timezone: Annotated[str | None, Field(description="IANA timezone name overriding the configured archive timezone.")] = None,
+    ) -> CallToolResult:
+        """Profile and timeline for one person."""
+        try:
+            return _rows_result(ProfileResponse, person_profile(
+                service, sender_query, limit=limit, timezone=timezone,
+            ))
+        except (LookupError, ValueError) as exc:
+            raise _tool_error(exc) from exc
+
+    @mcp.tool(
+        name="wparchive_chat_profile",
+        annotations=READ_ONLY,
+        structured_output=True,
+        description=(
+            "Extractive profile + timeline for one chat (no LLM): fuzzy "
+            "resolve of name/jid/id, exact totals (messages/media/deleted), "
+            "participants aggregated over the most recent messages, "
+            "first/last activity and a chronological timeline. Raises "
+            "chat_not_found / ambiguous_chat with alternatives; use "
+            "wparchive_list_chats or wparchive_resolve_chat to browse chats. "
+            "Read-only."
+        ),
+    )
+    def wparchive_chat_profile(
+        chat_query: Annotated[str, Field(min_length=1, description="Chat name (possibly partial), jid or numeric id.")],
+        limit: Annotated[int, Field(ge=1, le=200, description="Timeline cap: most recent messages rendered chronologically.")] = 50,
+        timezone: Annotated[str | None, Field(description="IANA timezone name overriding the configured archive timezone.")] = None,
+    ) -> CallToolResult:
+        """Profile and timeline for one chat."""
+        try:
+            return _rows_result(ProfileResponse, chat_profile(
+                service, chat_query, limit=limit, timezone=timezone,
+            ))
+        except (LookupError, ValueError) as exc:
+            raise _tool_error(exc) from exc
+
+    @mcp.tool(
+        name="wparchive_topic_timeline",
+        annotations=READ_ONLY,
+        structured_output=True,
+        description=(
+            "Chronological timeline of messages matching topic keywords (no "
+            "LLM): keywords are AND-combined by full-text search, the most "
+            "relevant matches are fetched, merged and sorted by time, and "
+            "the most recent ones are returned with snippets (stats reports "
+            "whether the pool covered every match). Optionally narrow to one "
+            "chat id or exact jid. Read-only."
+        ),
+    )
+    def wparchive_topic_timeline(
+        keywords: Annotated[str | list[str], Field(min_length=1, description="Topic words: one phrase ('sınav tarihi') or a list of words (AND-combined).")],
+        limit: Annotated[int, Field(ge=1, le=200, description="Maximum timeline events (most recent kept).")] = 50,
+        timezone: Annotated[str | None, Field(description="IANA timezone name overriding the configured archive timezone.")] = None,
+        chat: Annotated[str | int | None, Field(description="Optional chat filter: id or exact jid.")] = None,
+    ) -> CallToolResult:
+        """Chronological timeline for topic keywords."""
+        try:
+            return _rows_result(ProfileResponse, topic_timeline(
+                service, keywords, limit=limit, timezone=timezone, chat=chat,
+            ))
+        except (LookupError, ValueError) as exc:
+            raise _tool_error(exc) from exc
 
     # Kept so run_mcp() can close a lazily started embedding server on exit.
     try:

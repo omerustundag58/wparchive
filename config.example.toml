@@ -71,7 +71,7 @@ min_score = 0.65                        # default cosine threshold for semantic 
 
 
 [extract]
-# Local OCR / PDF text / Whisper transcription (sidecar: <root>/extract/text.sqlite)
+# Local OCR / PDF text / Whisper transcription (images, PDF, audio, video audio; sidecar: <root>/extract/text.sqlite)
 enabled = true
 ocr_langs = "tur+eng"
 tesseract = "tesseract"
@@ -80,6 +80,7 @@ pdftoppm = "pdftoppm"
 ffmpeg = "ffmpeg"
 whisper_cli = "whisper-cli"
 whisper_model = "~/.local/share/wparchive/models/ggml-base-q5_1.bin"
+# Daha yüksek doğruluk için örn. ggml-large-v3-turbo-q5_0.bin (~574 MB)
 whisper_lang = "tr"
 max_chars = 20000
 timeout = 300.0
@@ -93,6 +94,7 @@ min_confidence = 0.35
 max_title_chars = 120
 include_deleted = false
 default_hour = 9
+# lookback_days = 45  # isteğe bağlı: yalnızca son N gün mesajlarını tara
 
 [chats]
 # Empty include = archive ALL chats. Examples:

@@ -7,7 +7,10 @@ Everything runs locally with command-line engines — no cloud APIs, no keys:
   ``pdftoppm`` (page images) + ``tesseract`` OCR fallback for scans, capped at
   ``max_pdf_pages`` pages,
 - voice notes / audio: ``ffmpeg`` converts the source to 16 kHz mono 16-bit
-  WAV, then the local whisper.cpp CLI (``whisper-cli``) transcribes it.
+  WAV, then the local whisper.cpp CLI (``whisper-cli``) transcribes it,
+- videos: the audio track is extracted with ``ffmpeg -vn`` into the same kind
+  of 16 kHz mono WAV and transcribed with whisper.cpp; a video without an
+  audio track becomes an ``error`` row with a clear message (never a crash).
 
 Results live in a sidecar SQLite database (``<root>/extract/text.sqlite``) that
 is fully rebuildable; the main archive DB is only ever opened READ-ONLY, and
@@ -82,7 +85,7 @@ class ExtractConfig:
         tessdata_prefix: optional ``TESSDATA_PREFIX`` env for tesseract.
         pdftotext: poppler pdftotext binary (embedded PDF text).
         pdftoppm: poppler pdftoppm binary (renders PDF pages for OCR).
-        ffmpeg: ffmpeg binary (audio conversion to 16 kHz mono WAV).
+        ffmpeg: ffmpeg binary (audio/video conversion to 16 kHz mono WAV).
         whisper_cli: whisper.cpp command-line binary.
         whisper_model: path of the local GGML model file (``~`` expanded).
         whisper_lang: whisper ``-l`` language code (default Turkish).
@@ -260,12 +263,14 @@ def _save_extraction(conn: sqlite3.Connection, *, sha: str, kind: str,
 
 
 def kind_for_mime(mime: str | None) -> str | None:
-    """Map a media mime type to an extraction kind (image/pdf/audio/None)."""
+    """Map a media mime type to an extraction kind (image/pdf/audio/video/None)."""
     m = (mime or "").strip().lower()
     if m.startswith("image/"):
         return "image"
     if m.startswith("audio/"):
         return "audio"
+    if m.startswith("video/"):
+        return "video"
     if "pdf" in m:  # application/pdf and friends
         return "pdf"
     return None
@@ -282,6 +287,7 @@ def _select_media_rows(main_db_path: Path, shas: set[str] | None,
                 "height, duration, compressed FROM media "
                 "WHERE lower(COALESCE(mime, '')) LIKE 'image/%' "
                 "   OR lower(COALESCE(mime, '')) LIKE 'audio/%' "
+                "   OR lower(COALESCE(mime, '')) LIKE 'video/%' "
                 "   OR lower(COALESCE(mime, '')) LIKE '%pdf%' "
                 "ORDER BY sha256"
             )
@@ -528,8 +534,18 @@ def _extract_pdf(path: Path, cfg: ExtractConfig, env: dict) -> tuple[str, str, s
     return "pdftoppm+tesseract", cfg.ocr_langs, combined
 
 
-def _extract_audio(path: Path, cfg: ExtractConfig, env: dict) -> tuple[str, str, str]:
-    """Voice/audio: ffmpeg -> 16 kHz mono WAV -> whisper.cpp transcript."""
+_FFMPEG_WAV_ARGS = ("-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le")
+
+
+def _whisper_transcribe(path: Path, cfg: ExtractConfig, env: dict, *,
+                        ffmpeg_args: tuple[str, ...] = _FFMPEG_WAV_ARGS,
+                        ffmpeg_label: str = "ffmpeg") -> tuple[str, str, str]:
+    """ffmpeg-convert *path* to 16 kHz mono WAV, then whisper.cpp transcript.
+
+    Shared by the audio and video engines; ``ffmpeg_args`` selects what is
+    converted (the whole audio stream vs. the video's audio track). Returns
+    ``(engine, lang, text)``; raises ExtractionError on any failure.
+    """
     model = Path(cfg.whisper_model).expanduser()
     if not model.is_file():
         raise ExtractionError(
@@ -542,12 +558,11 @@ def _extract_audio(path: Path, cfg: ExtractConfig, env: dict) -> tuple[str, str,
         tmp_dir = Path(tmp)
         wav = tmp_dir / "audio.wav"
         rc, out, err = _run(
-            [ffmpeg, "-y", "-i", str(path), "-ar", "16000", "-ac", "1",
-             "-c:a", "pcm_s16le", str(wav)],
+            [ffmpeg, "-y", "-i", str(path), *ffmpeg_args, str(wav)],
             cfg, env,
         )
         if rc != 0 or not wav.is_file():
-            raise ExtractionError(_exit_error("ffmpeg", rc, err, out))
+            raise ExtractionError(_exit_error(ffmpeg_label, rc, err, out))
         prefix = tmp_dir / "transcript"
         rc, out, err = _run(
             [whisper, "-m", str(model), "-f", str(wav), "-l", cfg.whisper_lang,
@@ -563,10 +578,30 @@ def _extract_audio(path: Path, cfg: ExtractConfig, env: dict) -> tuple[str, str,
     return "whisper", cfg.whisper_lang, text
 
 
+def _extract_audio(path: Path, cfg: ExtractConfig, env: dict) -> tuple[str, str, str]:
+    """Voice/audio: ffmpeg -> 16 kHz mono WAV -> whisper.cpp transcript."""
+    return _whisper_transcribe(path, cfg, env)
+
+
+def _extract_video(path: Path, cfg: ExtractConfig, env: dict) -> tuple[str, str, str]:
+    """Video: extract the audio track (``ffmpeg -vn``) -> whisper transcript.
+
+    A video without an audio track makes ffmpeg fail; that surfaces as an
+    ``error`` row carrying ffmpeg's message while the run keeps going. A
+    silent video simply yields an ``empty`` transcript like silent audio.
+    """
+    return _whisper_transcribe(
+        path, cfg, env,
+        ffmpeg_args=("-vn",) + _FFMPEG_WAV_ARGS,
+        ffmpeg_label="ffmpeg (video audio track)",
+    )
+
+
 _EXTRACTORS = {
     "image": _extract_image,
     "pdf": _extract_pdf,
     "audio": _extract_audio,
+    "video": _extract_video,
 }
 
 

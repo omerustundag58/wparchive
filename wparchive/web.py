@@ -9,6 +9,12 @@ JSON API
 - GET /search          q, chat, sender, from, to, deleted, mode (semantic|hybrid), min_score, page
 - GET /chats           chat list
 - GET /chat/{id}       chat page (JSON): ?page=&page_size=
+- GET /ask             natural-language question (question, chat, sender, kind, msg_kind,
+                       max_evidence, include_deleted) -> extractive answer + evidence
+- GET /briefing        Turkish daily/weekly briefing (period, date, timezone)
+- GET /profile/person  person profile + timeline (query, limit, timezone)
+- GET /profile/chat    chat profile + timeline (query, limit, timezone)
+- GET /profile/topic   chronological topic timeline (query, limit, timezone, chat)
 - GET /media/{sha256}  serves an archived media file (path comes from the
                        database only; the sha must be hex64, so path
                        traversal is impossible)
@@ -33,9 +39,12 @@ from urllib.parse import urlencode
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from .ask import ask as answer_question
 from .auth import TokenAuthMiddleware, validate_api_binding
+from .briefings import build_briefing
 from .config import Config
 from .normalize import mask_jid
+from .profiles import chat_profile, person_profile, topic_timeline
 from .semantic import SemanticUnavailable
 from .service import ArchiveService, normalize_date_bound, to_local_iso
 from .store import Store
@@ -632,6 +641,92 @@ def create_app(store: Store, cfg: Config) -> FastAPI:
         return JSONResponse(
             {"chats": [dict(r) for r in store.list_chats(kind=kind or None)]}
         )
+
+    @app.get("/ask")
+    def ask_endpoint(
+        question: str = Query("", description="Natural-language question (Turkish or English)."),
+        chat: str = "",
+        sender: str = "",
+        kind: str = Query("", pattern="^(group|dm|channel|status|other)?$"),
+        msg_kind: str = Query("", pattern=_MSG_KIND_PATTERN),
+        max_evidence: int = Query(8, ge=1, le=20),
+        include_deleted: bool = False,
+    ):
+        if not question.strip():
+            raise HTTPException(400, "question must not be empty")
+        try:
+            data = answer_question(
+                service, question, chat=chat or None, kind=kind or None,
+                msg_kind=msg_kind or None, sender=sender or None,
+                max_evidence=max_evidence, include_deleted=include_deleted,
+            )
+        except (LookupError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
+
+    @app.get("/briefing")
+    def briefing_endpoint(
+        period: str = Query("daily", description="'daily' or 'weekly'."),
+        date: str = Query("", description="Anchor date YYYY-MM-DD (default today)."),
+        timezone: str = Query("", description="IANA timezone override."),
+    ):
+        try:
+            data = build_briefing(
+                service, period, date=date or None, timezone=timezone or None,
+            )
+        except (LookupError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
+
+    @app.get("/profile/person")
+    def profile_person(
+        query: str = Query("", description="Person name (full or part) or jid."),
+        limit: int = Query(50, ge=1, le=200),
+        timezone: str = Query("", description="IANA timezone override."),
+    ):
+        if not query.strip():
+            raise HTTPException(400, "sender query must not be empty")
+        try:
+            data = person_profile(
+                service, query, limit=limit, timezone=timezone or None,
+            )
+        except (LookupError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
+
+    @app.get("/profile/chat")
+    def profile_chat(
+        query: str = Query("", description="Chat name, jid or numeric id."),
+        limit: int = Query(50, ge=1, le=200),
+        timezone: str = Query("", description="IANA timezone override."),
+    ):
+        if not query.strip():
+            raise HTTPException(400, "chat query must not be empty")
+        try:
+            data = chat_profile(
+                service, query, limit=limit, timezone=timezone or None,
+            )
+        except (LookupError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
+
+    @app.get("/profile/topic")
+    def profile_topic(
+        query: str = Query("", description="Topic words (AND-combined)."),
+        limit: int = Query(50, ge=1, le=200),
+        timezone: str = Query("", description="IANA timezone override."),
+        chat: str = Query("", description="Optional chat id or exact jid."),
+    ):
+        if not query.strip():
+            raise HTTPException(400, "topic keywords must not be empty")
+        try:
+            data = topic_timeline(
+                service, query, limit=limit, timezone=timezone or None,
+                chat=chat or None,
+            )
+        except (LookupError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return JSONResponse(data, headers=CACHE_HEADERS_NOSTORE)
 
     @app.get("/chat/{chat_id}")
     def chat_page(

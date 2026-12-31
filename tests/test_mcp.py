@@ -32,6 +32,11 @@ EXPECTED_TOOLS = {
     "wparchive_upcoming_tasks",
     "wparchive_due_tasks",
     "wparchive_task_stats",
+    "wparchive_ask",
+    "wparchive_briefing",
+    "wparchive_person_profile",
+    "wparchive_chat_profile",
+    "wparchive_topic_timeline",
 }
 
 
@@ -94,7 +99,7 @@ def test_mcp_lists_only_readonly_tools(cfg, store):
     server = create_mcp_server(store, cfg)
     tools = asyncio.run(server.list_tools())
     assert {t.name for t in tools} == EXPECTED_TOOLS
-    assert len(tools) == 22
+    assert len(tools) == 27
     for t in tools:
         assert t.annotations is not None
         assert t.annotations.read_only_hint is True

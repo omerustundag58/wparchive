@@ -7,8 +7,12 @@ wparchive lazily starts a private llama-server on 127.0.0.1 and stops it at
 process exit.
 
 The vector index lives in ``<root>/semantic/embeddings.sqlite`` — a separate,
-rebuildable database. The main archive DB and its backups stay unchanged, and
-semantic queries never write to either database.
+rebuildable database. Message vectors sit in ``embeddings`` (keyed by message
+id); OCR/PDF/transcript text from the extraction sidecar
+(``<root>/extract/text.sqlite``) is embedded in chunks into
+``media_embeddings`` (keyed by media sha256 + chunk index). The main archive
+DB and its backups stay unchanged, and semantic queries never write to either
+database.
 """
 
 from __future__ import annotations
@@ -171,7 +175,104 @@ CREATE TABLE IF NOT EXISTS embeddings(
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_embeddings_model ON embeddings(model, dims);
+CREATE TABLE IF NOT EXISTS media_embeddings(
+    sha256 TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    dims INTEGER NOT NULL,
+    text_hash TEXT NOT NULL,
+    vector BLOB NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(sha256, chunk_index, model, dims)
+);
+CREATE INDEX IF NOT EXISTS idx_media_embeddings_model
+    ON media_embeddings(model, dims);
 """
+
+# Long OCR/transcript texts are chunked; this bounds pathological files
+# (a 20k-char extraction never turns into hundreds of vectors).
+MEDIA_MAX_CHUNKS = 16
+
+
+def media_text_chunks(
+    text: str | None, max_chars: int = 1200, max_chunks: int = MEDIA_MAX_CHUNKS,
+) -> list[str]:
+    """Split long OCR/transcript text into embedding-sized chunks.
+
+    Lines are whitespace-collapsed and exact duplicate lines are dropped
+    (OCR noise: repeated headers/footers), then the text is split at line
+    boundaries into pieces of at most ``max_chars`` chars; over-long single
+    lines are hard-split. The output is capped at ``max_chunks`` chunks, so
+    truncation is deterministic. Empty/whitespace text yields [].
+    """
+    limit = int(max_chars or 0)
+    lines: list[str] = []
+    seen: set[str] = set()
+    for raw in str(text or "").splitlines():
+        line = " ".join(raw.split())
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        lines.append(line)
+    if not lines:
+        return []
+    if limit <= 0:  # chunking disabled: everything in one chunk
+        return ["\n".join(lines)]
+    chunks: list[str] = []
+    current = ""
+    for line in lines:
+        while len(line) > limit:  # hard-split an oversized line
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+            current = line
+    if current:
+        chunks.append(current)
+    if max_chunks and max_chunks > 0 and len(chunks) > max_chunks:
+        chunks = chunks[:max_chunks]
+    return chunks
+
+
+def sidecar_texts(extract_db: str | Path) -> dict[str, str]:
+    """``{sha256: text}`` of status-ok extraction rows (read-only).
+
+    Opens the extraction sidecar (``<root>/extract/text.sqlite``) in
+    read-only mode; a missing, empty or broken sidecar simply yields no
+    media text, so message indexing/search keep working without it.
+    """
+    path = Path(extract_db)
+    if not path.is_file():
+        return {}
+    uri = "file:" + urllib.parse.quote(str(path.resolve())) + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=30)
+    except sqlite3.Error:
+        return {}
+    try:
+        rows = conn.execute(
+            "SELECT sha256, text FROM extractions "
+            "WHERE status = 'ok' AND text IS NOT NULL"
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return {
+        str(sha).strip().lower(): str(text or "")
+        for sha, text in rows
+        if str(text or "").strip()
+    }
 
 
 class _SemanticDB:
@@ -230,12 +331,17 @@ class _SemanticDB:
     def clear(self) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM embeddings")
+            self.conn.execute("DELETE FROM media_embeddings")
             self.conn.execute("DELETE FROM meta")
 
     def delete_other_models(self, model: str, dims: int) -> None:
         with self.conn:
             self.conn.execute(
                 "DELETE FROM embeddings WHERE model != ? OR dims != ?", (model, dims)
+            )
+            self.conn.execute(
+                "DELETE FROM media_embeddings WHERE model != ? OR dims != ?",
+                (model, dims),
             )
 
     def hashes(self, model: str, dims: int) -> dict[int, str]:
@@ -265,6 +371,83 @@ class _SemanticDB:
                      updated_at = excluded.updated_at""",
                 [(mid, model, dims, h, blob, now) for mid, h, blob in rows],
             )
+
+    # ------------------------------------------------------- media embeddings
+    def media_hashes(self, model: str, dims: int) -> dict[str, list[str]]:
+        """sha256 -> [text_hash per chunk] ordered by chunk_index."""
+        rows = self.conn.execute(
+            "SELECT sha256, chunk_index, text_hash FROM media_embeddings "
+            "WHERE model = ? AND dims = ? ORDER BY sha256, chunk_index",
+            (model, dims),
+        ).fetchall()
+        out: dict[str, list[str]] = {}
+        for row in rows:
+            out.setdefault(str(row["sha256"]), []).append(str(row["text_hash"]))
+        return out
+
+    def delete_media_shas(self, shas: list[str]) -> None:
+        if not shas:
+            return
+        with self.conn:
+            self.conn.executemany(
+                "DELETE FROM media_embeddings WHERE sha256 = ?",
+                [(s,) for s in shas],
+            )
+
+    def upsert_media_batch(self, rows: list[tuple], model: str, dims: int) -> None:
+        """rows: (sha256, chunk_index, text_hash, vector_blob)."""
+        now = utcnow_iso()
+        with self.conn:
+            self.conn.executemany(
+                """INSERT INTO media_embeddings(sha256, chunk_index, model, dims,
+                                                text_hash, vector, updated_at)
+                   VALUES(?,?,?,?,?,?,?)
+                   ON CONFLICT(sha256, chunk_index, model, dims) DO UPDATE SET
+                     text_hash = excluded.text_hash, vector = excluded.vector,
+                     updated_at = excluded.updated_at""",
+                [(sha, idx, model, dims, h, blob, now)
+                 for sha, idx, h, blob in rows],
+            )
+
+    def media_count(self, model: str, dims: int) -> tuple[int, int]:
+        """(distinct media shas, total chunks) for one model/dims; (0, 0) when
+        the media table is missing (indexes built by older versions)."""
+        try:
+            row = self.conn.execute(
+                "SELECT COUNT(DISTINCT sha256) AS shas, COUNT(*) AS chunks "
+                "FROM media_embeddings WHERE model = ? AND dims = ?",
+                (model, dims),
+            ).fetchone()
+        except sqlite3.Error:
+            return (0, 0)
+        return int(row["shas"]), int(row["chunks"])
+
+    def media_vectors_for_shas(
+        self, shas, model: str, dims: int,
+    ) -> dict[str, list[tuple[int, bytes]]]:
+        """sha256 -> [(chunk_index, vector_blob), ...] ordered by chunk."""
+        unique = sorted({str(s) for s in shas if s})
+        if not unique:
+            return {}
+        out: dict[str, list[tuple[int, bytes]]] = {}
+        try:
+            # Stay well below SQLite's variable limit (999 on older builds).
+            for start in range(0, len(unique), 800):
+                chunk = unique[start:start + 800]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    f"SELECT sha256, chunk_index, vector FROM media_embeddings "
+                    f"WHERE model = ? AND dims = ? AND sha256 IN ({placeholders}) "
+                    f"ORDER BY sha256, chunk_index",
+                    [model, dims, *chunk],
+                ).fetchall()
+                for row in rows:
+                    out.setdefault(str(row["sha256"]), []).append(
+                        (int(row["chunk_index"]), bytes(row["vector"]))
+                    )
+        except sqlite3.Error:
+            return out  # media table absent (older index): no media hits
+        return out
 
     def count(self, model: str | None = None, dims: int | None = None) -> int:
         sql = "SELECT COUNT(*) AS c FROM embeddings"
@@ -656,6 +839,24 @@ def build_index(
                 pending.append((mid, body, h))
         stale = [mid for mid in existing if mid not in seen]
         db.delete_ids(stale)
+
+        # Media text phase: OCR/PDF/transcript chunks from the extraction
+        # sidecar, keyed by media sha256. A missing/unbuilt sidecar simply
+        # contributes nothing; rebuild/config-change already cleared both
+        # tables above.
+        media_texts = sidecar_texts(cfg.storage.extract_db_path)
+        existing_media = db.media_hashes(sem.model, dims)
+        stale_media = [sha for sha in existing_media if sha not in media_texts]
+        db.delete_media_shas(stale_media)
+        pending_media: list[tuple[str, list[str], list[str]]] = []
+        for sha in sorted(media_texts):
+            chunks = media_text_chunks(media_texts[sha], sem.max_chars)
+            hashes = [text_hash(c) for c in chunks]
+            if existing_media.get(sha) != hashes:
+                # Chunk boundaries changed: replace the whole media item.
+                db.delete_media_shas([sha])
+                pending_media.append((sha, chunks, hashes))
+
         stats = {
             "total_messages": len(sources),
             "eligible": len(seen),
@@ -664,13 +865,20 @@ def build_index(
             "to_embed": len(pending),
             "embedded": 0,
             "batches": 0,
+            "media_total": len(media_texts),
+            "media_stale_removed": len(stale_media),
+            "media_to_embed": sum(len(c) for _, c, _ in pending_media),
+            "media_embedded": 0,
+            "media_batches": 0,
             "model": sem.model,
             "dimensions": dims,
         }
-        if pending:
+        if pending or pending_media:
             eng = engine if engine is not None else EmbeddingEngine(sem)
             owned = engine is None
             try:
+                total_work = len(pending) + stats["media_to_embed"]
+                done_work = 0
                 for start in range(0, len(pending), batch):
                     chunk = pending[start:start + batch]
                     vecs = eng.embed_texts([body for _, body, _ in chunk], query=False)
@@ -683,12 +891,33 @@ def build_index(
                     db.upsert_batch(rows, sem.model, dims)
                     stats["embedded"] += len(chunk)
                     stats["batches"] += 1
+                    done_work += len(chunk)
                     if progress:
-                        progress(stats["embedded"], len(pending))
+                        progress(done_work, total_work)
+                for start in range(0, len(pending_media), batch):
+                    chunk = pending_media[start:start + batch]
+                    bodies = [c for _, chunks, _ in chunk for c in chunks]
+                    vecs = eng.embed_texts(bodies, query=False)
+                    if len(vecs) != len(bodies):
+                        raise SemanticUnavailable("embedding count mismatch")
+                    rows = []
+                    pos = 0
+                    for sha, chunks, hashes in chunk:
+                        for idx, h in enumerate(hashes):
+                            arr = finalize_vector(vecs[pos], dims)
+                            rows.append((sha, idx, h, arr.tobytes()))
+                            pos += 1
+                    db.upsert_media_batch(rows, sem.model, dims)
+                    stats["media_embedded"] += len(bodies)
+                    stats["media_batches"] += 1
+                    done_work += len(bodies)
+                    if progress:
+                        progress(done_work, total_work)
             finally:
                 if owned:
                     eng.close()
         indexed = db.count(sem.model, dims)
+        media_shas, media_chunks = db.media_count(sem.model, dims)
         now = utcnow_iso()
         db.set_meta({
             "signature": sig,
@@ -701,8 +930,12 @@ def build_index(
             "model_mtime_ns": ident["model_mtime_ns"],
             "indexed_at": now,
             "count": str(indexed),
+            "media_count": str(media_shas),
+            "media_chunks": str(media_chunks),
         })
         stats["indexed"] = indexed
+        stats["media_indexed"] = media_shas
+        stats["media_chunks_indexed"] = media_chunks
         stats["indexed_at"] = now
         return stats
     finally:
@@ -718,6 +951,8 @@ def index_status(cfg: Config) -> dict:
         "dimensions": int(sem.dimensions),
         "built": False,
         "indexed_messages": 0,
+        "indexed_media": 0,
+        "indexed_media_chunks": 0,
         "indexed_at": None,
     }
     if not cfg.storage.semantic_db_path.is_file():
@@ -740,6 +975,9 @@ def index_status(cfg: Config) -> dict:
         info["built_pooling"] = meta.get("pooling")
         info["built_dimensions"] = (
             int(meta["dimensions"]) if meta.get("dimensions", "").isdigit() else None
+        )
+        info["indexed_media"], info["indexed_media_chunks"] = db.media_count(
+            sem.model, int(sem.dimensions)
         )
     except Exception:  # noqa: BLE001
         pass
@@ -764,8 +1002,25 @@ def semantic_rank(
     min_score: float | None = None,
     engine=None,
     include_reactions: bool = True,
-) -> tuple[list[tuple[sqlite3.Row, float]], dict]:
-    """Rank messages matching filters by cosine similarity to the query."""
+) -> tuple[list[tuple[sqlite3.Row, float]], list[dict], dict]:
+    """Rank messages AND media text (OCR/transcript) by cosine similarity.
+
+    Returns ``(scored, media_hits, info)``: ``scored`` is the message ranking
+    as before; ``media_hits`` are one entry per media sha256 whose indexed
+    OCR/PDF/transcript chunk matches the query::
+
+        {"sha256": str, "score": float, "chunk_index": int,
+         "messages": [candidate rows linked to the media, newest first]}
+
+    Media candidates inherit every filter through their linked messages (a
+    media surfaces only when at least one linked message matches the usual
+    chat/sender/date/deleted/kind/msg_kind/has_media filters), so the results
+    are consistent with message ranking. Chunk hits collapse into one hit per
+    sha256 (best chunk wins; lowest chunk index on ties) and ties between
+    media break by sha256 ascending — both deterministic. Read-only: the
+    semantic index is opened mode=ro and the extraction sidecar is not
+    touched here at all.
+    """
     sem = cfg.semantic
     if not sem.enabled:
         raise SemanticUnavailable("semantic search is disabled ([semantic] enabled = true)")
@@ -794,7 +1049,8 @@ def semantic_rank(
             )
         dims = int(meta.get("dimensions") or sem.dimensions)
         indexed_total = db.count(sem.model, dims)
-        if indexed_total <= 0:
+        indexed_media, indexed_media_chunks = db.media_count(sem.model, dims)
+        if indexed_total <= 0 and indexed_media_chunks <= 0:
             raise SemanticUnavailable(
                 "semantic index is empty; run: wparchive semantic-index"
             )
@@ -813,7 +1069,15 @@ def semantic_rank(
             deleted=deleted, kind=kind, msg_kind=msg_kind, has_media=has_media,
             include_reactions=include_reactions,
         )
+        media_msgs: dict[str, list[sqlite3.Row]] = {}
+        for row in rows:
+            sha = row["media_sha256"]
+            if sha:
+                media_msgs.setdefault(str(sha), []).append(row)
         vectors = db.vectors_for_ids([int(r["id"]) for r in rows], sem.model, dims)
+        media_vecs = db.media_vectors_for_shas(
+            list(media_msgs), sem.model, dims
+        )
     finally:
         db.close()
 
@@ -832,10 +1096,39 @@ def semantic_rank(
     # score descending; preserve candidate order (newest first) on ties
     scored.sort(key=lambda item: int(item[0]["id"]), reverse=True)
     scored.sort(key=lambda item: item[1], reverse=True)
+
+    # Media hits: best matching chunk per media sha256.
+    media_hits: list[dict] = []
+    for sha, entries in media_vecs.items():
+        best_score: float | None = None
+        best_idx = 0
+        for idx, blob in entries:
+            vec = _vector_from_blob(blob)
+            if len(vec) != len(qvec):
+                continue
+            score = float(math.sumprod(vec, qvec))
+            if not math.isfinite(score):
+                continue
+            if best_score is None or score > best_score:
+                best_score, best_idx = score, idx
+        if best_score is None or best_score < threshold:
+            continue
+        media_hits.append({
+            "sha256": sha,
+            "score": best_score,
+            "chunk_index": best_idx,
+            "messages": media_msgs.get(sha, []),
+        })
+    # score descending; sha256 ascending on ties (deterministic)
+    media_hits.sort(key=lambda hit: hit["sha256"])
+    media_hits.sort(key=lambda hit: hit["score"], reverse=True)
+
     info = {
         "model": sem.model,
         "dimensions": dims,
         "indexed_messages": int(meta.get("count") or indexed_total),
         "indexed_at": meta.get("indexed_at"),
+        "indexed_media": int(meta.get("media_count") or indexed_media),
+        "indexed_media_chunks": int(meta.get("media_chunks") or indexed_media_chunks),
     }
-    return scored, info
+    return scored, media_hits, info

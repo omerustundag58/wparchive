@@ -497,6 +497,130 @@ def cmd_resolve_chat(cfg: Config, args) -> int:
         store.close()
 
 
+def _evidence_line(ev: dict) -> str:
+    """One human-readable line for an ask() evidence citation."""
+    etype = str(ev.get("type") or "message")
+    if etype == "task":
+        when = ev.get("due_date") or ev.get("due_local") or "-"
+        chat = f" @{ev['source_chat_name']}" if ev.get("source_chat_name") else ""
+        return f"[görev] {ev.get('title') or '?'} (bitiş {when}{chat})"
+    when = (ev.get("sent_at_local") or ev.get("sent_at") or "?")[:19].replace("T", " ")
+    sender = ev.get("sender_name") or (
+        mask_jid(ev.get("sender_jid")) if ev.get("sender_jid") else "?"
+    )
+    chat = ev.get("chat_name") or ev.get("chat_id") or "?"
+    body = ev.get("text") or ev.get("snippet") or ev.get("caption") or ""
+    body = " ".join(str(body).split())
+    if len(body) > 200:
+        body = body[:197] + "..."
+    tag = {"media": "[medya] "}.get(etype, "")
+    flag = " [SILINDI]" if ev.get("is_deleted") else ""
+    return f"{tag}{when} {chat} / {sender}{flag}: {body}"
+
+
+def cmd_ask(cfg: Config, args) -> int:
+    """Deterministic natural-language QA over the archive (read-only)."""
+    from .ask import ask
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    service = ArchiveService(store, cfg)
+    try:
+        try:
+            data = ask(
+                service, args.question,
+                chat=args.chat, kind=args.kind, msg_kind=args.msg_kind,
+                sender=args.sender, max_evidence=args.max_evidence,
+                include_deleted=args.deleted == "1",
+            )
+        except (LookupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(data)
+        else:
+            print(data["answer"])
+            evidence = data.get("evidence") or []
+            if evidence:
+                print(f"\nkanıt ({len(evidence)}):")
+                for i, ev in enumerate(evidence, 1):
+                    print(f"  {i}. {_evidence_line(ev)}")
+        return 0
+    finally:
+        service.close()
+        store.close()
+
+
+def cmd_briefing(cfg: Config, args) -> int:
+    """Turkish daily/weekly briefing (read-only; --save writes its sidecar)."""
+    from .briefings import build_briefing, render_briefing_text, save_briefing
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    service = ArchiveService(store, cfg)
+    try:
+        try:
+            data = build_briefing(
+                service, args.period, date=args.date, timezone=args.timezone,
+            )
+            saved = save_briefing(service, data) if args.save else None
+        except (LookupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json({**data, "saved": saved} if saved else data)
+        else:
+            print(render_briefing_text(data))
+            if saved:
+                print(f"kaydedildi: {saved['path']} (id {saved['id']})")
+        return 0
+    finally:
+        service.close()
+        store.close()
+
+
+def cmd_profile(cfg: Config, args) -> int:
+    """Extractive person/chat/topic profiles & timelines (read-only)."""
+    from .profiles import (
+        chat_profile,
+        person_profile,
+        render_profile_text,
+        topic_timeline,
+    )
+    from .service import ArchiveService
+
+    store = _open_store(cfg)
+    service = ArchiveService(store, cfg)
+    try:
+        try:
+            if args.profile_action == "person":
+                data = person_profile(
+                    service, args.sender, limit=args.limit,
+                    timezone=args.timezone,
+                )
+            elif args.profile_action == "chat":
+                data = chat_profile(
+                    service, args.chat, limit=args.limit,
+                    timezone=args.timezone,
+                )
+            else:
+                data = topic_timeline(
+                    service, args.keywords, limit=args.limit,
+                    timezone=args.timezone, chat=args.chat,
+                )
+        except (LookupError, ValueError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            _print_json(data)
+        else:
+            print(render_profile_text(data))
+        return 0
+    finally:
+        service.close()
+        store.close()
+
+
 def cmd_stats(cfg: Config, args) -> int:
     from .service import ArchiveService
 
@@ -827,6 +951,56 @@ def main(argv: list[str] | None = None) -> int:
     p_resolve.add_argument("--limit", type=int, default=8, help="maximum matches")
     p_resolve.add_argument("--json", action="store_true", help="output JSON")
 
+    p_ask = sub.add_parser(
+        "ask", help="ask a natural-language question over the archive (read-only)"
+    )
+    p_ask.add_argument("question", help="question (Turkish or English)")
+    p_ask.add_argument("--chat", default=None, help="chat id, jid or name filter")
+    p_ask.add_argument("--sender", default=None, help="sender jid or name filter")
+    p_ask.add_argument("--kind", choices=["group", "dm", "channel", "status", "other"],
+                       default=None, help="chat kind filter")
+    p_ask.add_argument("--type", dest="msg_kind", choices=_MSG_KIND_CHOICES,
+                       action="append", default=None,
+                       help="message kind filter, repeatable (media=image+video+sticker)")
+    p_ask.add_argument("--max-evidence", type=int, default=8,
+                       help="evidence citation cap, 1-20 (default 8)")
+    p_ask.add_argument("--deleted", choices=["any", "0", "1"], default="any",
+                       help="'1' keeps deleted originals eligible (default: excluded)")
+    p_ask.add_argument("--json", action="store_true", help="output JSON")
+
+    p_brief = sub.add_parser(
+        "briefing",
+        help="Turkish daily/weekly briefing (read-only; --save writes the briefings sidecar)",
+    )
+    p_brief.add_argument("period", nargs="?", choices=["daily", "weekly"],
+                         default="daily", help="briefing period (default daily)")
+    p_brief.add_argument("--date", default=None, help="anchor date YYYY-MM-DD (default today)")
+    p_brief.add_argument("--timezone", default=None, help="IANA timezone override")
+    p_brief.add_argument("--save", action="store_true",
+                         help="also store the briefing in the briefings sidecar")
+    p_brief.add_argument("--json", action="store_true", help="output JSON")
+
+    p_prof = sub.add_parser(
+        "profile", help="person/chat/topic profiles and timelines (read-only)"
+    )
+    prof_sub = p_prof.add_subparsers(dest="profile_action", required=True)
+    pp_person = prof_sub.add_parser("person", help="profile of one person")
+    pp_person.add_argument("sender", help="person name (full or part) or jid")
+    pp_person.add_argument("--limit", type=int, default=50, help="timeline cap (max 200)")
+    pp_person.add_argument("--timezone", default=None, help="IANA timezone override")
+    pp_person.add_argument("--json", action="store_true", help="output JSON")
+    pp_chat = prof_sub.add_parser("chat", help="profile of one chat")
+    pp_chat.add_argument("chat", help="chat name, jid or numeric id")
+    pp_chat.add_argument("--limit", type=int, default=50, help="timeline cap (max 200)")
+    pp_chat.add_argument("--timezone", default=None, help="IANA timezone override")
+    pp_chat.add_argument("--json", action="store_true", help="output JSON")
+    pp_topic = prof_sub.add_parser("topic", help="chronological topic timeline")
+    pp_topic.add_argument("keywords", nargs="+", help="topic words (AND-combined)")
+    pp_topic.add_argument("--limit", type=int, default=50, help="timeline cap (max 200)")
+    pp_topic.add_argument("--timezone", default=None, help="IANA timezone override")
+    pp_topic.add_argument("--chat", default=None, help="narrow to one chat id or exact jid")
+    pp_topic.add_argument("--json", action="store_true", help="output JSON")
+
     p_stats = sub.add_parser("stats", help="show archive statistics (read-only)")
     p_stats.add_argument("--json", action="store_true", help="output JSON")
 
@@ -924,6 +1098,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_digest(cfg, args)
     if args.cmd == "resolve-chat":
         return cmd_resolve_chat(cfg, args)
+    if args.cmd == "ask":
+        return cmd_ask(cfg, args)
+    if args.cmd == "briefing":
+        return cmd_briefing(cfg, args)
+    if args.cmd == "profile":
+        return cmd_profile(cfg, args)
     if args.cmd == "stats":
         return cmd_stats(cfg, args)
     if args.cmd == "semantic-index":

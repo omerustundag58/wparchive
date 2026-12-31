@@ -396,7 +396,11 @@ class ArchiveService:
 
         Read-only: reads the main DB + the separate semantic index and only
         sends the query text to the local embedding server. Requires an index
-        built with ``wparchive semantic-index``.
+        built with ``wparchive semantic-index``. Besides message rows, media
+        whose indexed OCR/PDF/transcript text matches the query is returned in
+        ``media_results`` (score + snippet + the linked filter-matched
+        messages); ``total``/``count`` keep counting message results only and
+        ``media_total`` counts media hits.
         """
         view = self._check_view(view)
         kinds = validate_msg_kinds(msg_kind)
@@ -409,7 +413,7 @@ class ArchiveService:
         page = max(1, int(page))
         page_size = max(1, min(MAX_PAGE_SIZE, int(page_size)))
         date_from, date_to = _date_range(date_from, date_to, self.tz)
-        scored, info = semantic_rank(
+        scored, media_hits, info = semantic_rank(
             self.store, self.cfg, q, chat=chat, sender=sender or None,
             date_from=date_from, date_to=date_to, deleted=deleted,
             kind=kind or None, msg_kind=kinds, has_media=has_media,
@@ -424,6 +428,9 @@ class ArchiveService:
             item = _row(row, tz=self.tz)
             item["score"] = round(float(score), 4)
             results.append(compact_message_row(item) if view == "compact" else item)
+        media_results, media_total = self._media_hit_page(
+            media_hits, q.strip(), view, offset, page_size
+        )
         return {
             "query": q.strip(),
             "mode": "semantic",
@@ -435,8 +442,45 @@ class ArchiveService:
             "page_size": page_size,
             "count": len(results),
             "total": total,
+            "media_total": media_total,
             "results": results,
+            "media_results": media_results,
         }
+
+    def _media_hit_page(
+        self, media_hits: list[dict], query: str, view: str,
+        offset: int, limit: int,
+    ) -> tuple[list[dict], int]:
+        """Format one page of semantic media hits (OCR/transcript matches).
+
+        Each hit carries the media metadata, an OCR/transcript snippet around
+        the query and the linked filter-matched messages (citation fields);
+        the sidecar text is read lazily for the page window only, read-only.
+        """
+        window = media_hits[offset:offset + limit]
+        shas = [h["sha256"] for h in window]
+        links = self._linked_chats(shas) if shas else {}
+        results = []
+        for hit in window:
+            sha = hit["sha256"]
+            rec = self.store.get_media(sha)
+            extr = extracted_text(self.cfg.storage.extract_db_path, sha) or {}
+            results.append({
+                "sha256": sha,
+                "score": round(float(hit["score"]), 4),
+                "kind": extr.get("kind") or kind_for_mime(
+                    rec["mime"] if rec else None
+                ),
+                "mime": rec["mime"] if rec else None,
+                "width": rec["width"] if rec else None,
+                "height": rec["height"] if rec else None,
+                "duration": rec["duration"] if rec else None,
+                "extraction_status": extr.get("status", "not_extracted"),
+                "snippet": snippet_for(extr.get("text"), query),
+                "messages": [self._row_view(r, view) for r in hit.get("messages", [])],
+                "linked_chats": links.get(sha, []),
+            })
+        return results, len(media_hits)
 
     def semantic_status(self) -> dict:
         return index_status(self.cfg)
@@ -475,6 +519,12 @@ class ArchiveService:
         merged pool is capped at ``max(200, page * page_size * 4)`` candidates
         per list; ``total`` is the deduped pool size and ``total_approximate``
         flags that the cap may have truncated it.
+
+        Media whose indexed OCR/transcript text matches the query joins the
+        semantic candidate list through its newest linked message (so those
+        messages rank even when their own text does not match) and is also
+        reported in ``media_results`` with score, OCR snippet and citations;
+        ``media_total``/``media_candidates`` count media hits.
         """
         view = self._check_view(view)
         kinds = validate_msg_kinds(msg_kind)
@@ -502,11 +552,12 @@ class ArchiveService:
         )
 
         sem_scored: list = []
+        media_hits: list[dict] = []
         sem_info: dict = index_status(self.cfg)
         semantic_available = True
         semantic_error: str | None = None
         try:
-            sem_scored, info = semantic_rank(
+            sem_scored, media_hits, info = semantic_rank(
                 self.store, self.cfg, query, min_score=min_score,
                 engine=self._get_engine(), include_reactions=include_reactions,
                 **filters,
@@ -515,13 +566,32 @@ class ArchiveService:
         except SemanticUnavailable as exc:
             semantic_available = False
             semantic_error = str(exc)
-        sem_capped = len(sem_scored) > pool
-        sem_scored = sem_scored[:pool]
+
+        # Media hits (OCR/transcript) join the semantic candidate list through
+        # their newest linked filter-matched message; a message already
+        # matched by its own text keeps that entry (no duplicate ranks), and
+        # the merged list is re-sorted by cosine score (stable, so the
+        # message-text ordering is preserved on ties).
+        sem_entries = list(sem_scored)
+        claimed_ids = {int(row["id"]) for row, _score in sem_entries}
+        for hit in media_hits:
+            rep = next(
+                (m for m in hit.get("messages", [])
+                 if int(m["id"]) not in claimed_ids),
+                None,
+            )
+            if rep is None:
+                continue
+            claimed_ids.add(int(rep["id"]))
+            sem_entries.append((rep, float(hit["score"])))
+        sem_entries.sort(key=lambda entry: entry[1], reverse=True)
+        sem_capped = len(sem_entries) > pool
+        sem_rank_list = sem_entries[:pool]
 
         fts_rank = {int(r["id"]): i for i, r in enumerate(fts_rows, 1)}
         sem_rank: dict[int, int] = {}
         sem_score: dict[int, float] = {}
-        for i, (row, score) in enumerate(sem_scored, 1):
+        for i, (row, score) in enumerate(sem_rank_list, 1):
             mid = int(row["id"])
             if mid not in sem_rank:
                 sem_rank[mid] = i
@@ -530,7 +600,7 @@ class ArchiveService:
         rows_by_id: dict[int, dict] = {}
         for r in fts_rows:
             rows_by_id.setdefault(int(r["id"]), dict(r))
-        for row, _score in sem_scored:
+        for row, _score in sem_rank_list:
             rows_by_id.setdefault(int(row["id"]), dict(row))
 
         rrf_k = 60
@@ -569,6 +639,9 @@ class ArchiveService:
                 item.get("text") or item.get("caption"), query
             )
             results.append(compact_message_row(item) if view == "compact" else item)
+        media_results, media_total = self._media_hit_page(
+            media_hits, query, view, offset, page_size
+        )
         return {
             "query": query,
             "mode": "hybrid",
@@ -579,13 +652,16 @@ class ArchiveService:
             "indexed_messages": int(sem_info.get("indexed_messages") or 0),
             "indexed_at": sem_info.get("indexed_at"),
             "fts_candidates": len(fts_rows),
-            "semantic_candidates": len(sem_scored),
+            "semantic_candidates": len(sem_rank_list),
+            "media_candidates": len(media_hits),
             "page": page,
             "page_size": page_size,
             "count": len(results),
             "total": total,
             "total_approximate": total_approximate,
             "results": results,
+            "media_total": media_total,
+            "media_results": media_results,
         }
 
     def recent(

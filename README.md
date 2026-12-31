@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/SQLite-FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite FTS5">
   <img src="https://img.shields.io/badge/MCP-read--only-6E56CF" alt="MCP read-only">
   <img src="https://img.shields.io/badge/anlamsal%20arama-yerel%20Qwen3-0EA5E9" alt="Yerel anlamsal arama">
-  <img src="https://img.shields.io/badge/testler-285%20ge%C3%A7ti-brightgreen" alt="285 test geçti">
+  <img src="https://img.shields.io/badge/testler-381%20ge%C3%A7ti-brightgreen" alt="381 test geçti">
   <img src="https://img.shields.io/badge/durum-aktif%20geli%C5%9Ftirme-blue" alt="Aktif geliştirme">
 </p>
 
@@ -15,7 +15,7 @@
 > Bu depo kişisel bir arşiv aracıdır; WhatsApp oturumu, mesaj veritabanı, medya dosyaları, yedekler ve API anahtarları repoya dahil değildir.
 
 - **CLI (birincil arayüz):** arama, filtreleme, dışa aktarma, yedekleme, sağlık kontrolü, anlamsal indeks
-- **MCP sunucusu:** 22 salt-okunur araç (FTS5 + anlamsal + hibrit arama + medya OCR/transkript + görevler + bağlam penceresi)
+- **MCP sunucusu:** 27 salt-okunur araç (FTS5 + anlamsal + hibrit arama + medya OCR/transkript + görevler + bağlam/ask/brifing/profil penceresi)
 - **Anlamsal arama:** yerel Qwen3-Embedding + ayrı, yeniden üretilebilir vektör indeksi
 - **Web arayüzü:** isteğe bağlı FastAPI arayüzü (`127.0.0.1:8081`)
 - **Medya hattı:** SHA-256 tekilleştirme, WebP/video/ses sıkıştırma, EXIF GPS temizleme
@@ -53,7 +53,10 @@ salt-okunur sorgu katmanını (`ArchiveService`) kullanır.
 │   ├── web.py         FastAPI arama arayüzü (127.0.0.1:8081)
 │   ├── extract.py     yerel OCR/PDF/Whisper çıkarımı (yan DB: extract/text.sqlite)
 │   ├── tasks.py       kural tabanlı görev çıkarımı + hatırlatma yan DB'si (tasks/tasks.sqlite)
-│   └── __main__.py    CLI: run|web|export|backup|init|search|semantic-index|chats|messages|stats|doctor|mcp|...
+│   ├── ask.py         kural tabanlı, LLM'siz kanıt Q&A (wparchive ask)
+│   ├── briefings.py   günlük/haftalık şablonlu brifing
+│   ├── profiles.py    kişi/sohbet/konu profilleri + zaman çizelgesi
+│   └── __main__.py    CLI: run|web|export|backup|init|search|semantic-index|chats|messages|stats|doctor|mcp|ask|briefing|profile|...
 └── tests/             birim + sahte-olay + CLI/MCP testleri
 
 /home/omer/wparsiv/                   # arşiv kökü (700; config ile değişir)
@@ -123,6 +126,10 @@ $W search-media "kelime" [--page N] [--page-size N] [--json]
 $W digest [--since ZAMAN] [--since-message-id ID] [--chat ...] [--kind ...]
                     [--max-chars N] [--json]
 $W resolve-chat "isim" [--json]
+$W ask "soru" [--chat ...] [--kind ...] [--type ...] [--sender ...]
+                    [--max-evidence N] [--include-deleted] [--json]
+$W briefing [daily|weekly] [--date YYYY-MM-DD] [--timezone TZ] [--save] [--json]
+$W profile person|chat|topic ... [--json]
 $W tasks extract|list|upcoming|due|add|done|dismiss|stats ...
 $W chats [--kind group|dm|channel|status|other] [--json]
 $W messages CHAT_ID [--type TYPE]... [--with-media any|yes|no]
@@ -255,6 +262,11 @@ Araçlar:
 - `wparchive_get_conversation_context` — bir mesajı öncesi/sonrasıyla kronolojik bağlam penceresi (hedef `is_target=true`, `before/after` 0–50 aralığına kırpılır, `exclude_kinds` ile reaksiyonlar dışarıda bırakılabilir)
 - `wparchive_resolve_chat` — sohbet adı/jid/id'den bulanık arama (Türkçe karakter katlama; adsız sohbetlerde jid + son gönderen)
 - `wparchive_digest` — "yeni ne var?" özeti: `since`/`since_message_id` imleci, `next_cursor`, sohbet/jid/ad filtresi, mesaj türleri, karakter bütçesi; reaksiyon ve gürültüyü atlar
+- `wparchive_ask` — kural tabanlı, LLM'siz doğal dil arşiv sorusu; sohbet/tarih/tür/medya/görev ipuçlarını çözer, çıkarımsal cevap + kanıt alıntıları döndürür (`chat`, `kind`, `msg_kind`, `sender`, `max_evidence`, `include_deleted`)
+- `wparchive_briefing` — günlük/haftalık şablonlu brifing (mesaj/sohbet/gönderen/medya/görev/uyarılar; isteğe bağlı `date`/`timezone`; yalnızca üretir, kaydetmez)
+- `wparchive_person_profile` — bulanık gönderen araması + kesin istatistik/sohbetler/zaman çizelgesi (`query`, `limit`, `timezone`)
+- `wparchive_chat_profile` — bulanık sohbet araması + istatistik/katılımcılar/zaman çizelgesi (`query`, `limit`, `timezone`)
+- `wparchive_topic_timeline` — anahtar kelime/konu zaman çizelgesi, tüm sohbetler veya sohbet filtresiyle (`keywords`, `limit`, `timezone`, `chat`)
 - `wparchive_get_media` — sha256 ile medya kaydı (dosya var mı bilgisi + `ocr_text`/durum/`linked_chats`)
 - `wparchive_get_media_text` — medya OCR/PDF/transkript metnini doğrudan döndürür (durum: ok/empty/error/skipped/not_extracted)
 - `wparchive_get_media_content` — görseli MCP `image` içeriği olarak döndürür (`max_px`, varsayılan 1200; raster görseller; PDF için `get_media_text`)
@@ -487,7 +499,7 @@ etkinleşir.
 cd /home/omer/wparchive && .venv/bin/python -m pytest tests/ -q
 ```
 
-285 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
+381 test: şema/FTS + indeks planı, tekrar eleme (UNIQUE), revoke
 (bulunan/bulunamayan/mezar taşı kurtarma), toplu transaction/rollback, geçiş
 migration'ı, foto WebP+EXIF-GPS, video 720p (gerçek ffmpeg), ses Opus,
 sticker/belge olduğu gibi, sıkıştırma işe yaramazsa orijinali saklama,
@@ -495,7 +507,7 @@ indirme limiti/pacing/zaman aşımı/kurtarma, history medya ön eleme ve
 batch/revoke sıralaması, yedek katmanlı saklama + gzip, config geriye uyumluluk,
 export Markdown + `[SİLİNDİ]` + `--all`, web uç noktaları + path-traversal,
 CLI JSON/insan çıktısı, çoklu filtreler (mesaj türü/medya/sohbet/gönderen),
-MCP araçları/işaretleri/salt-okunurluk (22 araç) + bağlam aracı, kompakt görünüm, reaksiyon filtresi, digest/imleç, medya içerik/metin araçları, yapılandırılmış hatalar, anlamsal indeks
+MCP araçları/işaretleri/salt-okunurluk (27 araç) + bağlam aracı, kompakt görünüm, reaksiyon filtresi, digest/imleç, medya içerik/metin araçları, ask/brifing/profil, medya semantik indeksi, video transkripsiyonu, yapılandırılmış hatalar, anlamsal indeks
 (artımlı/rebuild/eski kayıt temizleme, sahte embedding motoru ile sıralama +
 tüm filtreler + sayfalama, indeks yoksa/uyumsuzsa hata), CLI/MCP/web anlamsal
 arama ve `doctor` kontrolleri (sağlıklı arşiv, eksik medya, eski yedek,
@@ -514,12 +526,12 @@ başına tek embedding motoru ve yanlış/doğrulanamayan sunucuyu reddetme.
 - Medya indirme yalnızca tek işte sıralanır (FFI güvenliği), sıkıştırma paralel.
 - MCP HTTP/web LAN için `[api] token` bearer auth zorunludur; token yoksa loopback dışına bağlanmaz. Firewall ile 8081/8082 portlarını LAN'a kısıtlayın; HTTPS yoktur.
 - `wparchive_get_media_content` yalnızca raster görselleri döndürür; PDF için `unsupported_media` hatası verir, `wparchive_get_media_text` kullanın.
-- Semantik indekse yalnızca mesaj metni/altyazı gömülür; OCR/Whisper transkriptleri `wparchive_search_media_text` ile aranır.
+- Semantik indekse mesaj metni/altyazı ve OCR/Whisper transkriptleri (chunk bazlı `media_embeddings`) gömülür; video sesleri de transkribe edilir.
 - Anlamsal arama harici `llama-server` + GGUF model gerektirir (varsayılan
   Qwen3-Embedding-0.6B q8_0 ~610 MB); indeks dosyası `semantic/embeddings.sqlite`
-  ana yedeğe dahil değildir ve `semantic-index` ile yeniden üretilebilir. OCR/transkript (`extract/text.sqlite`) ve görev (`tasks/tasks.sqlite`) yan DB'leri de yedek dışındadır, yeniden üretilebilir. Zaman dilimi `timezone` ayarı (varsayılan `Europe/Istanbul`); gün filtreleri yerel gündür, MCP yanıtları UTC + `*_local` alanları içerir. `search --hybrid` / `search-media` / `tasks` komutları CLI'da kullanılabilir.
-  Yalnızca metni/altyazısı olan mesajlar gömülür; görsel/ses içeriği ayrıca
-  çıkarılmaz. Arama sırasında yalnızca filtrelenen adayların vektörleri
+  ana yedeğe dahil değildir ve `semantic-index` ile yeniden üretilebilir. OCR/transkript (`extract/text.sqlite`), görev (`tasks/tasks.sqlite`) ve brifing (`briefings/briefings.sqlite`) yan DB'leri de yedek dışındadır, yeniden üretilebilir. Zaman dilimi `timezone` ayarı (varsayılan `Europe/Istanbul`); gün filtreleri yerel gündür, MCP yanıtları UTC + `*_local` alanları içerir. `search --hybrid` / `search-media` / `tasks` komutları CLI'da kullanılabilir.
+  OCR/Whisper çıkarımı olmayan medya için yalnızca mesaj metni/altyazı
+  gömülür. Arama sırasında yalnızca filtrelenen adayların vektörleri
   okunur; filtre yoksa tüm indeks vektörleri belleğe alınır.
 - Durum (status) mesajları `status@broadcast` olarak `kind='status'` ile
   arşivlenir.

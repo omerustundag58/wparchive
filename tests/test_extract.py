@@ -224,10 +224,10 @@ def make_main_db(path: Path, rows: list[tuple[str, str, str]]) -> Path:
 
 
 def make_world(tmp_path, *, mime: str = "image/jpeg", data: bytes = b"media-bytes",
-               stored_path: str | None = None) -> SimpleNamespace:
+               stored_path: str | None = None, suffix: str = ".webp") -> SimpleNamespace:
     """Archive root + main DB with one media row + its stored file."""
     root = tmp_path / "root"
-    sha, media_path = make_media_file(root, data)
+    sha, media_path = make_media_file(root, data, suffix=suffix)
     main_db = make_main_db(
         tmp_path / "db" / "wparchive.sqlite",
         [(sha, stored_path or str(media_path), mime)],
@@ -260,8 +260,10 @@ def test_kind_for_mime_unit():
     assert kind_for_mime("image/jpeg") == "image"
     assert kind_for_mime("IMAGE/WEBP") == "image"
     assert kind_for_mime("audio/ogg; codecs=opus") == "audio"
+    assert kind_for_mime("video/mp4") == "video"
+    assert kind_for_mime("VIDEO/QuickTime") == "video"
     assert kind_for_mime("application/pdf") == "pdf"
-    assert kind_for_mime("video/mp4") is None
+    assert kind_for_mime("application/zip") is None
     assert kind_for_mime(None) is None
     assert kind_for_mime("") is None
 
@@ -662,6 +664,134 @@ def test_audio_timeout_recorded(tmp_path, fake_tools, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Video transcription (audio track -> whisper)
+# ---------------------------------------------------------------------------
+
+
+def test_video_transcription_success(tmp_path, fake_tools, monkeypatch):
+    scratch = tmp_path / "scratchtmp"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    model = make_model(tmp_path)
+    world = make_world(tmp_path, mime="video/mp4", data=b"mp4-bytes", suffix=".mp4")
+    sidecar = extract_db_path(world.root)
+    cfg = make_cfg(fake_tools, tmp_path, whisper_model=str(model))
+
+    stats = run(world.main_db, world.root, sidecar, cfg)
+
+    assert stats["scanned"] == 1 and stats["processed"] == 1
+    assert stats["ok"] == 1 and stats["kinds"] == {"video": 1}
+    assert stats["scanned"] == (
+        stats["ok"] + stats["empty"] + stats["errors"]
+        + stats["missing"] + stats["skipped"]
+    )
+    row = extracted_text(sidecar, world.sha)
+    assert row is not None
+    assert row["status"] == "ok"
+    assert row["text"] == "FAKE TRANSKRİPT METNİ"
+    assert row["kind"] == "video"
+    assert row["engine"] == "whisper"
+    assert row["lang"] == "tr"
+    assert row["chars"] == len(row["text"])
+
+    lines = fake_tools.lines()
+    # ffmpeg extracted the audio track (-vn) to 16 kHz mono WAV in a temp dir...
+    ffmpeg_line = next(line for line in lines if line.startswith("ffmpeg "))
+    assert (
+        f"ffmpeg -y -i {world.media_path} -vn -ar 16000 -ac 1 -c:a pcm_s16le"
+        in ffmpeg_line
+    )
+    wav_path = ffmpeg_line.split(" ")[-1]
+    assert wav_path.endswith("audio.wav") and wav_path.startswith(str(scratch))
+    # ...and whisper-cli transcribed exactly that wav
+    whisper_line = next(line for line in lines if line.startswith("whisper-cli "))
+    assert f"-m {model}" in whisper_line
+    assert f"-f {wav_path}" in whisper_line
+    assert "-l tr" in whisper_line and "-otxt" in whisper_line and "-nt" in whisper_line
+    assert f"LANG=tr MODEL={model}" in "\n".join(lines)
+    # temp dir cleaned up (wav + transcript gone)
+    assert list(scratch.iterdir()) == []
+
+
+def test_video_without_audio_track_errors_cleanly(tmp_path, fake_tools, monkeypatch):
+    make_model(tmp_path)
+    world = make_world(tmp_path, mime="video/mp4", data=b"silent-mp4", suffix=".mp4")
+    monkeypatch.setenv("FAKE_FFMPEG_MODE", "error")  # e.g. "no audio stream"
+    sidecar = extract_db_path(world.root)
+    cfg = make_cfg(fake_tools, tmp_path)
+
+    stats = run(world.main_db, world.root, sidecar, cfg)
+
+    assert stats["errors"] == 1 and stats["ok"] == 0 and stats["processed"] == 1
+    row = extracted_text(sidecar, world.sha)
+    assert row["status"] == "error"
+    assert row["kind"] == "video"
+    assert "ffmpeg" in row["error"] and "audio track" in row["error"]
+    assert "boom" in row["error"]  # ffmpeg's own message is kept
+    # whisper never ran because ffmpeg already failed, and the run went on
+    assert not any(line.startswith("whisper-cli ") for line in fake_tools.lines())
+
+    # fixed engine -> forced retry succeeds
+    monkeypatch.delenv("FAKE_FFMPEG_MODE")
+    stats2 = run(world.main_db, world.root, sidecar, cfg, force=True)
+    assert stats2["ok"] == 1 and stats2["errors"] == 0
+    assert extracted_text(sidecar, world.sha)["status"] == "ok"
+
+
+def test_video_silent_audio_yields_empty_transcript(tmp_path, fake_tools, monkeypatch):
+    make_model(tmp_path)
+    world = make_world(
+        tmp_path, mime="video/quicktime", data=b"silent-mov", suffix=".mov"
+    )
+    monkeypatch.setenv("FAKE_WHISPER_MODE", "empty")
+    sidecar = extract_db_path(world.root)
+    stats = run(world.main_db, world.root, sidecar, make_cfg(fake_tools, tmp_path))
+    assert stats["empty"] == 1 and stats["ok"] == 0 and stats["errors"] == 0
+    row = extracted_text(sidecar, world.sha)
+    assert row["status"] == "empty"
+    assert row["text"] == "" and row["chars"] == 0
+    assert row["kind"] == "video" and row["engine"] == "whisper"
+
+
+def test_selection_includes_video_rows(tmp_path, fake_tools):
+    root = tmp_path / "root"
+    isha, ipath = make_media_file(root, b"pic")
+    vsha, vpath = make_media_file(root, b"clip", suffix=".mp4")
+    asha, apath = make_media_file(root, b"voice", suffix=".ogg")
+    main_db = make_main_db(tmp_path / "db" / "wparchive.sqlite", [
+        (isha, str(ipath), "image/jpeg"),
+        (vsha, str(vpath), "video/mp4"),
+        (asha, str(apath), "audio/ogg"),
+    ])
+    make_model(tmp_path)
+    sidecar = extract_db_path(root)
+
+    stats = run(main_db, str(root), sidecar, make_cfg(fake_tools, tmp_path))
+
+    assert stats["scanned"] == 3 and stats["ok"] == 3
+    assert stats["kinds"] == {"image": 1, "audio": 1, "video": 1}
+    assert extracted_text(sidecar, vsha)["kind"] == "video"
+    assert extracted_text(sidecar, vsha)["status"] == "ok"
+    # videos and audio share the whisper pipeline; ffmpeg ran once per media
+    ffmpeg_lines = [l for l in fake_tools.lines() if l.startswith("ffmpeg ")]
+    assert len(ffmpeg_lines) == 2
+    assert any("-vn " in l for l in ffmpeg_lines)
+    assert any("-vn " not in l for l in ffmpeg_lines)
+
+
+def test_video_whisper_failure_recorded(tmp_path, fake_tools, monkeypatch):
+    make_model(tmp_path)
+    world = make_world(tmp_path, mime="video/webm", data=b"webm-bytes", suffix=".webm")
+    monkeypatch.setenv("FAKE_WHISPER_MODE", "error")
+    sidecar = extract_db_path(world.root)
+    stats = run(world.main_db, world.root, sidecar, make_cfg(fake_tools, tmp_path))
+    assert stats["errors"] == 1
+    row = extracted_text(sidecar, world.sha)
+    assert row["status"] == "error" and row["kind"] == "video"
+    assert "whisper" in row["error"]
+
+
+# ---------------------------------------------------------------------------
 # Sidecar read APIs, isolation, filters
 # ---------------------------------------------------------------------------
 
@@ -761,7 +891,7 @@ def test_shas_filter_limit_and_unknown_shas(tmp_path, fake_tools):
     main_db = make_main_db(tmp_path / "db" / "wparchive.sqlite", [
         (sha1, str(p1), "image/jpeg"),
         (sha2, str(p2), "audio/ogg"),
-        (sha3, str(p3), "video/mp4"),  # ignored
+        (sha3, str(p3), "video/mp4"),  # selected like image/audio/pdf now
         (sha4, str(p4), "application/pdf"),
     ])
     sidecar = extract_db_path(root)
@@ -786,10 +916,14 @@ def test_shas_filter_limit_and_unknown_shas(tmp_path, fake_tools):
     assert stats2["skipped"] == 1
 
     stats3 = run(main_db, str(root), sidecar, cfg, limit=5)
-    assert stats3["scanned"] == 3  # video/mp4 row never selected
-    assert stats3["processed"] == 1  # only the pdf row was still pending
-    assert stats3["ok"] == 1
+    assert stats3["scanned"] == 4  # video rows are selected too
+    assert stats3["processed"] == 2  # the pending pdf and video rows
+    assert stats3["ok"] == 1 and stats3["errors"] == 1
     assert extracted_text(sidecar, sha4)["status"] == "ok"
+    # the video row was attempted with kind "video" and errored on the model
+    video_row = extracted_text(sidecar, sha3)
+    assert video_row["kind"] == "video" and video_row["status"] == "error"
+    assert "whisper model not found" in video_row["error"]
 
 
 def test_progress_callback_called_for_every_candidate(tmp_path, fake_tools):
