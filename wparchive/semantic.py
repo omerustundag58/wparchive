@@ -898,8 +898,12 @@ def build_index(
                 for sha, chunks, hashes in pending_media:
                     for idx, (text, h) in enumerate(zip(chunks, hashes)):
                         media_items.append((sha, idx, h, text))
-                for start in range(0, len(media_items), batch):
-                    chunk = media_items[start:start + batch]
+                # Media OCR/transcript chunks are much longer than chat messages;
+                # cap each embedding request so a 4-core MacBook CPU does not
+                # exceed the per-request HTTP timeout.
+                media_batch = max(1, min(batch, 4))
+                for start in range(0, len(media_items), media_batch):
+                    chunk = media_items[start:start + media_batch]
                     bodies = [text for _sha, _idx, _h, text in chunk]
                     vecs = eng.embed_texts(bodies, query=False)
                     if len(vecs) != len(chunk):
